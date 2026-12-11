@@ -1,0 +1,188 @@
+<mujoco model="nonstop_placement">
+  <!--
+    Self-contained mobile manipulator for non-stop placement.
+    Primitives only, no external meshes.
+
+    Base: differential drive (two driven wheels + two passive casters).
+          Moves ONLY through wheel/floor contact, never by writing qpos.
+    Arm : 4 revolute DoF arranged so the end effector can reach forward,
+          up/down, and translate opposite to base motion (so the grasped
+          object can be held near-zero world velocity while the base rolls).
+          A wrist pitch keeps the object bottom parallel to the table top.
+    Gripper: parallel jaw, two slide fingers, friction grasp only.
+  -->
+
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10">
+    <flag contact="enable"/>
+  </option>
+
+  <default>
+    <geom condim="4" friction="1.0 0.02 0.001" solref="0.01 1" solimp="0.95 0.99 0.001"/>
+    <joint damping="0.5" armature="0.01"/>
+    <default class="wheel">
+      <geom type="cylinder" rgba="0.15 0.15 0.15 1" friction="1.5 0.02 0.001"/>
+    </default>
+    <default class="arm">
+      <joint damping="2.0" armature="0.05"/>
+      <geom type="capsule" rgba="0.3 0.5 0.85 1" density="700"/>
+    </default>
+    <default class="finger">
+      <geom type="box" rgba="0.2 0.2 0.2 1" friction="3.0 0.1 0.002"
+            solref="0.004 1" solimp="0.98 0.999 0.0005"/>
+    </default>
+  </default>
+
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.2 0.25 0.3" rgb2="0.3 0.35 0.4"
+             width="300" height="300"/>
+    <material name="grid" texture="grid" texrepeat="12 12" reflectance="0.1"/>
+    <material name="table" rgba="0.55 0.4 0.25 1"/>
+    <material name="object" rgba="0.9 0.3 0.2 1"/>
+    <material name="target" rgba="0.1 0.8 0.2 0.35"/>
+    <material name="goal" rgba="0.2 0.4 0.95 0.35"/>
+  </asset>
+
+  <worldbody>
+    <light name="top" pos="0 0 4" dir="0 0 -1" diffuse="0.8 0.8 0.8"/>
+    <light name="side" pos="3 -3 3" dir="-1 1 -1" diffuse="0.4 0.4 0.4"/>
+    <geom name="floor" type="plane" size="0 0 0.1" material="grid" condim="4"
+          friction="1.5 0.02 0.001"/>
+
+    <!-- ===================== MOBILE MANIPULATOR ===================== -->
+    <body name="base" pos="0 0 0.12">
+      <freejoint name="base_free"/>
+      <inertial pos="0 0 0.02" mass="12" diaginertia="0.3 0.3 0.4"/>
+      <geom name="chassis" type="box" size="0.22 0.16 0.07" pos="0 0 0.02"
+            rgba="0.85 0.75 0.2 1"/>
+
+      <!-- Driven wheels (left/right), spin about local y. Axle at z=0.09 so
+           the 0.09 m-radius wheels carry the robot on the floor. Placed
+           forward of center, under the arm's mass, so most weight sits on the
+           driven wheels (traction) and a single rear caster takes the rest. -->
+      <body name="wheel_left" pos="0.08 0.17 -0.03">
+        <joint name="wheel_left" type="hinge" axis="0 1 0" damping="0.05" armature="0.01"/>
+        <geom class="wheel" size="0.09 0.03" euler="1.5708 0 0"/>
+      </body>
+      <body name="wheel_right" pos="0.08 -0.17 -0.03">
+        <joint name="wheel_right" type="hinge" axis="0 1 0" damping="0.05" armature="0.01"/>
+        <geom class="wheel" size="0.09 0.03" euler="1.5708 0 0"/>
+      </body>
+      <!-- Single rear caster -> statically determinate 3-point stance, no
+           vertical rocking. Low friction so it rolls/slides freely. -->
+      <geom name="caster_b" type="sphere" size="0.03" pos="-0.19 0 -0.089"
+            rgba="0.1 0.1 0.1 1" friction="0.02 0.002 0.0001"/>
+
+      <!-- ===================== ARM ===================== -->
+      <!-- Mounted toward the front of the chassis. +x is base forward. -->
+      <body name="arm_mount" pos="0.1 0 0.09">
+        <!-- J0: yaw (rotate arm plane about z) -->
+        <body name="link0" pos="0 0 0.05">
+          <joint class="arm" name="j_yaw" type="hinge" axis="0 0 1" range="-3.1416 3.1416"/>
+          <geom class="arm" fromto="0 0 0 0 0 0.12" size="0.035"/>
+          <!-- J1: shoulder pitch (lift arm up/down), axis=y -->
+          <body name="link1" pos="0 0 0.12">
+            <joint class="arm" name="j_shoulder" type="hinge" axis="0 1 0"
+                   range="-2.2 2.2"/>
+            <geom class="arm" fromto="0 0 0 0.26 0 0" size="0.03"/>
+            <!-- J2: elbow pitch, axis=y -->
+            <body name="link2" pos="0.26 0 0">
+              <joint class="arm" name="j_elbow" type="hinge" axis="0 1 0"
+                     range="-2.6 2.6"/>
+              <geom class="arm" fromto="0 0 0 0.24 0 0" size="0.026"/>
+              <!-- J3: wrist pitch, axis=y, keeps object bottom level -->
+              <body name="link3" pos="0.24 0 0">
+                <joint class="arm" name="j_wrist" type="hinge" axis="0 1 0"
+                       range="-2.6 2.6"/>
+                <geom class="arm" fromto="0 0 0 0.06 0 0" size="0.022"/>
+
+                <!-- ===================== GRIPPER ===================== -->
+                <body name="palm" pos="0.08 0 0">
+                  <geom type="box" size="0.02 0.055 0.03" rgba="0.2 0.2 0.2 1"/>
+                  <!-- EE reference site at the grasp center -->
+                  <site name="ee" pos="0.06 0 0" size="0.008" rgba="1 1 0 1"/>
+                  <!-- Parallel fingers slide along y (open/close). Grip the
+                       upper part of the object so its bottom protrudes below
+                       the finger tips and clears the table top on placement. -->
+                  <body name="finger_left" pos="0.065 0.045 0.015">
+                    <joint name="finger_left" type="slide" axis="0 1 0"
+                           range="-0.045 0.01" damping="8" armature="0.001"/>
+                    <geom class="finger" name="finger_left" size="0.03 0.006 0.032"/>
+                  </body>
+                  <body name="finger_right" pos="0.065 -0.045 0.015">
+                    <joint name="finger_right" type="slide" axis="0 -1 0"
+                           range="-0.045 0.01" damping="8" armature="0.001"/>
+                    <geom class="finger" name="finger_right" size="0.03 0.006 0.032"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+
+    <!-- ===================== TABLE ===================== -->
+    <!-- Placed to the robot's +y side so the base drives parallel (along +x).
+         Long axis along x, near edge at y=0.40 (reachable side). -->
+    <body name="table" pos="1.4 0.70 0.35">
+      <geom name="table_top" type="box" size="0.7 0.3 0.02" material="table"
+            friction="1.0 0.02 0.001"/>
+      <geom name="table_leg1" type="box" size="0.03 0.03 0.165" pos="0.6 0.25 -0.185" material="table"/>
+      <geom name="table_leg2" type="box" size="0.03 0.03 0.165" pos="-0.6 0.25 -0.185" material="table"/>
+      <geom name="table_leg3" type="box" size="0.03 0.03 0.165" pos="0.6 -0.25 -0.185" material="table"/>
+      <geom name="table_leg4" type="box" size="0.03 0.03 0.165" pos="-0.6 -0.25 -0.185" material="table"/>
+    </body>
+
+    <!-- ===================== OBJECT ===================== -->
+    <!-- Cuboid grasped at start. Starts at the gripper; env settles it. -->
+    <body name="object" pos="0.33 0 0.32">
+      <freejoint name="object_free"/>
+      <inertial pos="0 0 0" mass="0.15" diaginertia="0.0002 0.0002 0.0002"/>
+      <geom name="object" type="box" size="0.025 0.025 0.04" material="object"
+            friction="2.0 0.05 0.001" solref="0.005 1" solimp="0.98 0.999 0.0005"/>
+    </body>
+
+    <!-- ===================== VISUAL MARKERS (no collision) ===================== -->
+    <body name="place_target" pos="1.2 0.52 0.42" mocap="true">
+      <geom name="place_target" type="box" size="0.03 0.03 0.001" material="target"
+            contype="0" conaffinity="0"/>
+    </body>
+    <body name="final_goal" pos="2.6 0.0 0.02" mocap="true">
+      <geom name="final_goal" type="cylinder" size="0.12 0.001" material="goal"
+            contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <!-- Differential drive: velocity servos on the two wheels -->
+    <velocity name="a_wheel_left"  joint="wheel_left"  kv="30" ctrlrange="-30 30"/>
+    <velocity name="a_wheel_right" joint="wheel_right" kv="30" ctrlrange="-30 30"/>
+    <!-- Arm: position servos (joint-space); workspace control is layered in env -->
+    <position name="a_yaw"      joint="j_yaw"      kp="40" kv="6"  ctrlrange="-3.1416 3.1416"/>
+    <position name="a_shoulder" joint="j_shoulder" kp="80" kv="12" ctrlrange="-2.2 2.2"/>
+    <position name="a_elbow"    joint="j_elbow"    kp="60" kv="9"  ctrlrange="-2.6 2.6"/>
+    <position name="a_wrist"    joint="j_wrist"    kp="25" kv="4"  ctrlrange="-2.6 2.6"/>
+    <!-- Gripper: one command drives both fingers symmetrically via tendon -->
+    <position name="a_grip"     tendon="grip" kp="60" kv="3" ctrlrange="-0.045 0.01"/>
+  </actuator>
+
+  <tendon>
+    <!-- Couple the two fingers so a single ctrl opens/closes both equally -->
+    <fixed name="grip">
+      <joint joint="finger_left"  coef="0.5"/>
+      <joint joint="finger_right" coef="0.5"/>
+    </fixed>
+  </tendon>
+
+  <sensor>
+    <framepos objtype="site" objname="ee" name="ee_pos"/>
+    <framelinvel objtype="site" objname="ee" name="ee_linvel"/>
+    <framepos objtype="body" objname="object" name="obj_pos"/>
+    <framelinvel objtype="body" objname="object" name="obj_linvel"/>
+    <framepos objtype="body" objname="base" name="base_pos"/>
+    <framequat objtype="body" objname="base" name="base_quat"/>
+    <framelinvel objtype="body" objname="base" name="base_linvel"/>
+    <frameangvel objtype="body" objname="base" name="base_angvel"/>
+  </sensor>
+</mujoco>

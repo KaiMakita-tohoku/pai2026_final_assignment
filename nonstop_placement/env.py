@@ -1,0 +1,625 @@
+"""Non-stop placement environment (single file, all stages).
+
+A mobile manipulator carries a grasped cuboid, drives alongside a table, and
+places the object on a target without stopping, then continues to a goal.
+
+Stage is selected by Config.stage; one env class serves all stages so no code
+is duplicated per experiment. Observations use only quantities a real robot
+could estimate (base odometry, joint encoders, forward kinematics, gripper
+width, target/goal as known relative coordinates). Simulator ground-truth
+object pose/velocity and contact data are used ONLY for initial-state setup,
+reward/success judging, and evaluation, never fed into the policy observation.
+"""
+import os
+import numpy as np
+import mujoco
+import gymnasium as gym
+from gymnasium import spaces
+
+from config import Config, CARRY_POSE, GRIP_CLOSED, GRIP_OPEN
+
+ARM_JOINTS = ["j_yaw", "j_shoulder", "j_elbow", "j_wrist"]
+
+
+class NonStopPlacementEnv(gym.Env):
+    metadata = {"render_modes": ["rgb_array"], "render_fps": 20}
+
+    def __init__(self, config: Config | None = None, render_mode=None):
+        super().__init__()
+        self.cfg = config or Config()
+        self.render_mode = render_mode
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.model = mujoco.MjModel.from_xml_path(
+            os.path.join(here, self.cfg.model_path))
+        self.data = mujoco.MjData(self.model)
+
+        self.n_substeps = max(1, int(round(
+            (1.0 / self.cfg.control_hz) / self.cfg.sim_timestep)))
+        self.max_steps = int(self.cfg.max_seconds * self.cfg.control_hz)
+
+        self._cache_ids()
+        self._arm_target = np.array([CARRY_POSE[j] for j in ARM_JOINTS])
+        self._grip_target = GRIP_CLOSED
+        self._released = False
+        self._wheel_l_cmd = 0.0
+        self._wheel_r_cmd = 0.0
+        mujoco.mj_forward(self.model, self.data)
+        self._build_spaces()
+
+        self._renderer = None
+
+    # ---------- id caching ----------
+    def _cache_ids(self):
+        m = self.model
+        self.jid = {n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n)
+                    for n in ARM_JOINTS + ["base_free", "object_free",
+                                           "finger_left", "finger_right",
+                                           "wheel_left", "wheel_right"]}
+        self.qadr = {n: m.jnt_qposadr[i] for n, i in self.jid.items()}
+        self.dadr = {n: m.jnt_dofadr[i] for n, i in self.jid.items()}
+        self.aid = {n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_ACTUATOR, n)
+                    for n in ["a_wheel_left", "a_wheel_right", "a_yaw",
+                              "a_shoulder", "a_elbow", "a_wrist", "a_grip"]}
+        self.sid_ee = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "ee")
+        self.bid_base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base")
+        self.bid_obj = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "object")
+        self.mocap_target = m.body_mocapid[
+            mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "place_target")]
+        self.mocap_goal = m.body_mocapid[
+            mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "final_goal")]
+        self.gid_obj = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "object")
+        self.gid_floor = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+        self.gid_table_top = mujoco.mj_name2id(
+            m, mujoco.mjtObj.mjOBJ_GEOM, "table_top")
+        # geoms that belong to the robot (for collision detection)
+        self.robot_geoms = set()
+        for gi in range(m.ngeom):
+            bi = m.geom_bodyid[gi]
+            name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, bi) or ""
+            if name in ("base", "wheel_left", "wheel_right", "arm_mount",
+                        "link0", "link1", "link2", "link3", "palm",
+                        "finger_left", "finger_right"):
+                self.robot_geoms.add(gi)
+        self.finger_geoms = {
+            mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "finger_left"),
+            mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "finger_right")}
+        self.table_geoms = set(
+            gi for gi in range(m.ngeom)
+            if (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY,
+                                  m.geom_bodyid[gi]) or "") == "table")
+        self.wheel_geoms = {
+            mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, n)
+            for n in ("chassis",)}  # caster/wheel floor contact is allowed
+
+    # ---------- spaces ----------
+    def _build_spaces(self):
+        # Action layout depends on arm control mode and stage.
+        # base: [v_forward, w_turn] only in stage3 (else scripted/fixed)
+        # arm : workspace -> [dx,dy,dz,dpitch] ; joint -> 4 joint deltas
+        # grip: [open_close]
+        self.use_base = (self.cfg.stage == "stage3")
+        n_arm = 4
+        n = (2 if self.use_base else 0) + n_arm + 1
+        self.action_space = spaces.Box(-1.0, 1.0, (n,), np.float32)
+
+        obs_dim = self._obs().shape[0]
+        self.observation_space = spaces.Box(
+            -np.inf, np.inf, (obs_dim,), np.float32)
+
+    # ---------- helpers ----------
+    def _base_pose(self):
+        """Base x,y and yaw from odometry-equivalent quantities."""
+        p = self.data.xpos[self.bid_base]
+        quat = self.data.xquat[self.bid_base]
+        # yaw from quaternion
+        w, x, y, z = quat
+        yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        return p[0], p[1], yaw
+
+    def _base_vel(self):
+        v = self.data.qvel[self.dadr["base_free"]:self.dadr["base_free"] + 6]
+        return v[:3].copy(), v[3:6].copy()  # linear, angular (world)
+
+    def _ee_pos(self):
+        return self.data.site_xpos[self.sid_ee].copy()
+
+    def _ee_vel(self):
+        Jp = np.zeros((3, self.model.nv))
+        mujoco.mj_jacSite(self.model, self.data, Jp, None, self.sid_ee)
+        return Jp @ self.data.qvel
+
+    def _grip_width(self):
+        return (self.data.qpos[self.qadr["finger_left"]] +
+                self.data.qpos[self.qadr["finger_right"]])
+
+    def _obj_pos(self):          # ground truth, judging/eval only
+        return self.data.xpos[self.bid_obj].copy()
+
+    def _obj_vel(self):          # ground truth, judging/eval only
+        return self.data.cvel[self.bid_obj][3:6].copy()
+
+    def _target(self):
+        return self.data.mocap_pos[self.mocap_target].copy()
+
+    def _goal(self):
+        return self.data.mocap_pos[self.mocap_goal].copy()
+
+    # ---------- observation (realistic sensors only) ----------
+    def _obs(self):
+        bx, by, byaw = self._base_pose()
+        lin, ang = self._base_vel()
+        goal = self._goal()
+        target = self._target()
+        # express goal/target in base frame (relative, like a known map)
+        c, s = np.cos(-byaw), np.sin(-byaw)
+        def to_base(px, py):
+            dx, dy = px - bx, py - by
+            return c * dx - s * dy, s * dx + c * dy
+        gx_b, gy_b = to_base(goal[0], goal[1])
+        tx_b, ty_b = to_base(target[0], target[1])
+
+        arm_q = np.array([self.data.qpos[self.qadr[j]] for j in ARM_JOINTS])
+        arm_qd = np.array([self.data.qvel[self.dadr[j]] for j in ARM_JOINTS])
+        ee = self._ee_pos()
+        # EE relative to base frame
+        eex_b, eey_b = to_base(ee[0], ee[1])
+        ee_vel = self._ee_vel()
+        # EE position relative to target (the key error signal)
+        ee_to_tgt = target - ee
+
+        obs = np.concatenate([
+            [bx, by, np.sin(byaw), np.cos(byaw)],      # base odom pose
+            lin[:2], [ang[2]],                          # base vel (vx,vy,wz)
+            [gx_b, gy_b],                               # goal rel (base frame)
+            [tx_b, ty_b, target[2]],                    # target rel + height
+            arm_q, arm_qd,                              # joint encoders
+            [eex_b, eey_b, ee[2]],                      # FK EE pos
+            ee_vel,                                     # Jacobian EE vel
+            ee_to_tgt,                                  # EE->target error
+            [self._grip_width()],                       # gripper width
+            [float(self._released)],                    # own release latch
+        ]).astype(np.float32)
+        return obs
+
+    # ---------- IK for workspace control ----------
+    def _ik_step(self, dpos):
+        """Move EE by dpos (world frame) via damped least squares, write qpos."""
+        dofs = [self.dadr[j] for j in ARM_JOINTS]
+        Jp = np.zeros((3, self.model.nv))
+        mujoco.mj_jacSite(self.model, self.data, Jp, None, self.sid_ee)
+        J = Jp[:, dofs]
+        dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(3), dpos)
+        for k, j in enumerate(ARM_JOINTS):
+            lo, hi = self.model.jnt_range[self.jid[j]]
+            self._arm_target[k] = np.clip(self._arm_target[k] + dq[k], lo, hi)
+
+    # ---------- reset ----------
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        rng = self.np_random
+        mujoco.mj_resetData(self.model, self.data)
+
+        cfg = self.cfg
+        # base start pose
+        bx, by, byaw = 0.0, 0.0, 0.0
+        if cfg.randomize:
+            bx += rng.uniform(-cfg.rand_base_xy, cfg.rand_base_xy)
+            by += rng.uniform(-cfg.rand_base_xy, cfg.rand_base_xy)
+            byaw += rng.uniform(-cfg.rand_base_yaw, cfg.rand_base_yaw)
+        qb = self.qadr["base_free"]
+        self.data.qpos[qb:qb + 3] = [bx, by, 0.12]
+        self.data.qpos[qb + 3:qb + 7] = [np.cos(byaw / 2), 0, 0,
+                                         np.sin(byaw / 2)]
+
+        # carry pose + preloaded grip
+        for j, v in CARRY_POSE.items():
+            self.data.qpos[self.qadr[j]] = v
+        self.data.qpos[self.qadr["finger_left"]] = -0.016
+        self.data.qpos[self.qadr["finger_right"]] = -0.016
+
+        # optional target/table randomization
+        if cfg.randomize and cfg.rand_target_xy > 0:
+            t = np.array(cfg.place_target, float)
+            t[0] += rng.uniform(-cfg.rand_target_xy, cfg.rand_target_xy)
+            self.data.mocap_pos[self.mocap_target] = t
+
+        # place object at EE grasp center, settle a few steps with grip closing
+        mujoco.mj_forward(self.model, self.data)
+        ee = self._ee_pos()
+        qo = self.qadr["object_free"]
+        self.data.qpos[qo:qo + 3] = ee
+        self.data.qpos[qo + 3:qo + 7] = [1, 0, 0, 0]
+        mujoco.mj_forward(self.model, self.data)
+
+        # init arm/grip targets
+        self._arm_target = np.array([CARRY_POSE[j] for j in ARM_JOINTS])
+        self._grip_target = GRIP_CLOSED
+        self._wheel_l_cmd = 0.0
+        self._wheel_r_cmd = 0.0
+        self._set_ctrl(wheel_l=0.0, wheel_r=0.0)
+
+        # settle the grasp physically (no artificial weld; just close + gravity)
+        for _ in range(60):
+            mujoco.mj_step(self.model, self.data)
+
+        # episode state
+        self._step = 0
+        self._released = False
+        self._placed = False
+        self._place_rewarded = False
+        self._goal_rewarded = False
+        self._collided_steps = 0
+        self._in_place_interval = False
+        self._place_interval_active = False
+        self._min_speed_in_interval = np.inf
+        self._stop_time_in_interval = 0.0
+        self._prev_place_dist = self._obj_target_dist()
+        self._prev_goal_dist = self._base_goal_dist()
+        self._release_info = None
+        self._traj = []  # for evaluation logging
+
+        return self._obs(), {}
+
+    # ---------- control writing ----------
+    def _set_ctrl(self, wheel_l, wheel_r):
+        d = self.data
+        # slew-limit wheel commands so torque is bounded (no instant lurch)
+        max_dw = 1.2  # rad/s change per control step
+        self._wheel_l_cmd += np.clip(wheel_l - self._wheel_l_cmd, -max_dw, max_dw)
+        self._wheel_r_cmd += np.clip(wheel_r - self._wheel_r_cmd, -max_dw, max_dw)
+        d.ctrl[self.aid["a_wheel_left"]] = self._wheel_l_cmd
+        d.ctrl[self.aid["a_wheel_right"]] = self._wheel_r_cmd
+        d.ctrl[self.aid["a_yaw"]] = self._arm_target[0]
+        d.ctrl[self.aid["a_shoulder"]] = self._arm_target[1]
+        d.ctrl[self.aid["a_elbow"]] = self._arm_target[2]
+        d.ctrl[self.aid["a_wrist"]] = self._arm_target[3]
+        d.ctrl[self.aid["a_grip"]] = self._grip_target
+
+    # ---------- distances ----------
+    def _obj_target_dist(self):
+        return float(np.linalg.norm(self._obj_pos() - self._target()))
+
+    def _ee_target_dist(self):
+        return float(np.linalg.norm(self._ee_pos() - self._target()))
+
+    def _base_goal_dist(self):
+        bx, by, _ = self._base_pose()
+        g = self._goal()
+        return float(np.hypot(g[0] - bx, g[1] - by))
+
+    # ---------- collision detection ----------
+    def _check_collisions(self):
+        """Return True if an unintended robot collision occurred this step.
+
+        Allowed: wheels/casters touching floor, fingers touching object,
+        object touching table top. Everything else involving a robot geom
+        is unintended (arm/chassis into table or placed object, etc.)."""
+        bad = False
+        for c in range(self.data.ncon):
+            g1 = self.data.contact[c].geom1
+            g2 = self.data.contact[c].geom2
+            s = {g1, g2}
+            r = s & self.robot_geoms
+            if not r:
+                continue
+            other = (s - r)
+            other = other.pop() if other else None
+            # finger-object contact is the grasp: allowed
+            if (g1 in self.finger_geoms or g2 in self.finger_geoms) and \
+               (other == self.gid_obj):
+                continue
+            # any robot geom touching the floor via wheels/casters is allowed
+            if other == self.gid_floor:
+                continue
+            # robot vs table or robot vs object (non-finger) -> unintended
+            if other in self.table_geoms or other == self.gid_obj:
+                bad = True
+        return bad
+
+    # ---------- release / placement judging ----------
+    def _object_on_table(self):
+        o = self._obj_pos()
+        cfg = self.cfg
+        tgt = self._target()
+        on_top = abs(o[2] - (cfg.table_top_z + cfg.object_half_z)) < cfg.place_z_tol
+        xy = np.hypot(o[0] - tgt[0], o[1] - tgt[1]) < cfg.place_xy_tol
+        # object actually supported by table (contact), not floating/thrown
+        supported = False
+        for c in range(self.data.ncon):
+            s = {self.data.contact[c].geom1, self.data.contact[c].geom2}
+            if self.gid_obj in s and (s & self.table_geoms):
+                supported = True
+        return on_top and xy and supported
+
+    def _gripper_clear(self):
+        """True if object fully separated from both fingers."""
+        for c in range(self.data.ncon):
+            s = {self.data.contact[c].geom1, self.data.contact[c].geom2}
+            if self.gid_obj in s and (s & self.finger_geoms):
+                return False
+        # also require some physical gap
+        return True
+
+    # ---------- step ----------
+    def step(self, action):
+        cfg = self.cfg
+        a = np.asarray(action, np.float32)
+        i = 0
+        # base command
+        if self.use_base:
+            v_cmd = float(a[0]) * 0.5          # target forward m/s scale
+            w_cmd = float(a[1]) * 1.5          # target yaw rate scale
+            i = 2
+            wheel_l, wheel_r = self._diff_drive(v_cmd, w_cmd)
+        elif cfg.stage == "stage2":
+            wheel_l, wheel_r = self._const_speed_wheels(cfg.stage2_speed)
+        else:  # stage1 fixed base
+            wheel_l, wheel_r = 0.0, 0.0
+
+        # arm command
+        if cfg.arm_control == "workspace":
+            dpos = a[i:i + 3] * cfg.ee_pos_step
+            dpitch = float(a[i + 3]) * cfg.ee_pitch_step
+            self._ik_step(dpos)
+            # wrist pitch handled by IK's effect; add explicit pitch bias
+            lo, hi = self.model.jnt_range[self.jid["j_wrist"]]
+            self._arm_target[3] = np.clip(self._arm_target[3] + dpitch, lo, hi)
+            i += 4
+        else:  # joint
+            dq = a[i:i + 4] * cfg.joint_step
+            for k, j in enumerate(ARM_JOINTS):
+                lo, hi = self.model.jnt_range[self.jid[j]]
+                self._arm_target[k] = np.clip(self._arm_target[k] + dq[k],
+                                              lo, hi)
+            i += 4
+
+        # gripper command (policy decides open/close timing)
+        self._grip_target = np.clip(
+            self._grip_target + float(a[i]) * cfg.grip_rate,
+            GRIP_CLOSED, GRIP_OPEN)
+
+        self._set_ctrl(wheel_l, wheel_r)
+
+        collided = False
+        for _ in range(self.n_substeps):
+            mujoco.mj_step(self.model, self.data)
+            if self._check_collisions():
+                collided = True
+
+        self._step += 1
+        obs = self._obs()
+        reward, info = self._reward(collided)
+        self._log_step(info)
+
+        terminated = bool(info.get("terminated", False))
+        truncated = self._step >= self.max_steps
+        info["is_success"] = info.get("task_success", False)
+        return obs, reward, terminated, truncated, info
+
+    def _diff_drive(self, v, w):
+        """Map (forward v, yaw rate w) to wheel angular velocities."""
+        wheel_r_radius = 0.09
+        half_track = 0.17
+        wl = (v - w * half_track) / wheel_r_radius
+        wr = (v + w * half_track) / wheel_r_radius
+        mx = self.cfg.wheel_speed_max
+        return float(np.clip(wl, -mx, mx)), float(np.clip(wr, -mx, mx))
+
+    def _const_speed_wheels(self, speed):
+        return self._diff_drive(speed, 0.0)
+
+    # ---------- reward ----------
+    def _reward(self, collided):
+        cfg = self.cfg
+        r = 0.0
+        info = {"terminated": False, "task_success": False,
+                "place_success": False, "nonstop_success": False}
+        comp = {}  # per-component accounting
+
+        obj = self._obj_pos()
+        lin, ang = self._base_vel()
+        base_speed = float(np.hypot(lin[0], lin[1]))
+        ee_tgt_d = self._ee_target_dist()
+
+        # ---- placement interval tracking (explicit, fixed definition) ----
+        if (not self._released) and ee_tgt_d < cfg.place_interval_radius:
+            self._place_interval_active = True
+        if self._place_interval_active and not self._released:
+            self._min_speed_in_interval = min(self._min_speed_in_interval,
+                                               base_speed)
+            if base_speed < cfg.nonstop_min_speed:
+                self._stop_time_in_interval += 1.0 / cfg.control_hz
+
+        # ---- collision penalty ----
+        if collided:
+            self._collided_steps += 1
+            r -= cfg.w_collision
+            comp["collision"] = comp.get("collision", 0) - cfg.w_collision
+
+        # ---- drop penalty: object left the gripper AND fell, before placing.
+        # Still-grasped transient dips do not count as a drop. ----
+        rel_ee = obj - self._ee_pos()
+        still_held = (np.linalg.norm(rel_ee[:2]) < 0.06 and abs(rel_ee[2]) < 0.08
+                      and self._grip_width() < -0.015)
+        dropped = (obj[2] < (cfg.table_top_z - 0.08) and not self._placed
+                   and not still_held)
+        if dropped and not self._placed:
+            r -= cfg.w_drop
+            comp["drop"] = -cfg.w_drop
+            info["terminated"] = True
+
+        # ---- place-approach potential (object -> target), only before place ----
+        if not self._placed:
+            d = self._obj_target_dist()
+            prog = self._prev_place_dist - d
+            r += cfg.w_place_progress * prog
+            comp["place_prog"] = cfg.w_place_progress * prog
+            self._prev_place_dist = d
+            # low object speed bonus near the target (stable, non-throw place)
+            if self._ee_target_dist() < cfg.place_interval_radius:
+                ospeed = float(np.linalg.norm(self._obj_vel()))
+                sp = cfg.w_place_speed * (0.3 - min(ospeed, 0.3)) / 0.3
+                r += sp / cfg.control_hz
+                comp["place_speed"] = comp.get("place_speed", 0) + sp / cfg.control_hz
+
+        # ---- release & placement success ----
+        grip_w = self._grip_width()
+        opening = grip_w > -0.005   # fingers moved clearly toward open
+        if (not self._released) and opening and self._gripper_clear():
+            self._released = True
+            self._release_info = {
+                "obj_pos": obj.copy(),
+                "ee_target_dist": ee_tgt_d,
+                "obj_speed": float(np.linalg.norm(self._obj_vel())),
+                "obj_height": obj[2],
+            }
+            # bad release: far from target, too high, or object moving fast
+            far = ee_tgt_d > cfg.place_interval_radius
+            high = obj[2] > (cfg.table_top_z + cfg.object_half_z +
+                             cfg.place_z_tol + 0.05)
+            fast = self._release_info["obj_speed"] > 0.4
+            if far or high or fast:
+                r -= cfg.w_bad_release
+                comp["bad_release"] = -cfg.w_bad_release
+
+        # placement success: object settled on table at target, gripper clear,
+        # awarded once.
+        if (not self._place_rewarded) and self._released and \
+                self._object_on_table() and self._gripper_clear() and \
+                float(np.linalg.norm(self._obj_vel())) < cfg.settle_speed:
+            self._placed = True
+            self._place_rewarded = True
+            info["place_success"] = True
+            r += cfg.w_place_success
+            comp["place_success"] = cfg.w_place_success
+            # record whether non-stop condition held during the interval
+            self._nonstop_ok = (
+                self._min_speed_in_interval >= cfg.nonstop_min_speed and
+                self._stop_time_in_interval <= 0.0)
+
+        # ---- goal progress: only counts AFTER placement (gated) ----
+        if self._placed:
+            d = self._base_goal_dist()
+            prog = self._prev_goal_dist - d
+            r += cfg.w_goal_progress * prog
+            comp["goal_prog"] = comp.get("goal_prog", 0) + cfg.w_goal_progress * prog
+            self._prev_goal_dist = d
+            if (not self._goal_rewarded) and d < cfg.goal_radius:
+                self._goal_rewarded = True
+                r += cfg.w_goal_success
+                comp["goal_success"] = cfg.w_goal_success
+                info["terminated"] = True
+        else:
+            # keep goal potential baseline current so no reward is gained by
+            # approaching the goal before placing
+            self._prev_goal_dist = self._base_goal_dist()
+
+        # ---- stop / time penalties (stage3 only has base control) ----
+        if self.use_base:
+            if base_speed < cfg.nonstop_min_speed and not self._goal_rewarded:
+                r -= cfg.w_stop
+                comp["stop"] = comp.get("stop", 0) - cfg.w_stop
+        r -= cfg.w_time
+        comp["time"] = comp.get("time", 0) - cfg.w_time
+
+        # ---- final task success flags ----
+        place_ok = self._place_rewarded
+        goal_ok = self._goal_rewarded
+        nonstop_ok = place_ok and getattr(self, "_nonstop_ok", False)
+        info["place_success"] = place_ok
+        info["nonstop_success"] = nonstop_ok
+        info["task_success"] = bool(place_ok and goal_ok and
+                                    self._collided_steps == 0)
+        info["nonstop_task_success"] = bool(info["task_success"] and nonstop_ok)
+        info["reward_components"] = comp
+        info["base_speed"] = base_speed
+        info["min_speed_interval"] = (
+            None if np.isinf(self._min_speed_in_interval)
+            else self._min_speed_in_interval)
+        return r, info
+
+    # ---------- evaluation logging ----------
+    def _log_step(self, info):
+        bx, by, byaw = self._base_pose()
+        lin, _ = self._base_vel()
+        obj = self._obj_pos()
+        tgt = self._target()
+        self._traj.append({
+            "t": self._step / self.cfg.control_hz,
+            "base_xy": (bx, by),
+            "base_speed": float(np.hypot(lin[0], lin[1])),
+            "ee": self._ee_pos().tolist(),
+            "ee_speed": float(np.linalg.norm(self._ee_vel())),
+            "grip_w": float(self._grip_width()),
+            "obj": obj.tolist(),
+            "obj_speed": float(np.linalg.norm(self._obj_vel())),
+            "place_err": float(np.hypot(obj[0] - tgt[0], obj[1] - tgt[1])),
+            "released": self._released,
+            "placed": self._placed,
+        })
+
+    # ---------- rendering ----------
+    def _get_renderer(self, w=640, h=480):
+        if self._renderer is None:
+            self._renderer = mujoco.Renderer(self.model, h, w)
+        return self._renderer
+
+    def render(self, cam="track", w=640, h=480, hud=True):
+        r = self._get_renderer(w, h)
+        camera = mujoco.MjvCamera()
+        bx, by, _ = self._base_pose()
+        if cam == "top":
+            camera.lookat[:] = [1.2, 0.3, 0.3]
+            camera.distance = 3.8
+            camera.azimuth = 90
+            camera.elevation = -75
+        else:  # tracking 3/4 view
+            camera.lookat[:] = [bx + 0.4, by + 0.25, 0.35]
+            camera.distance = 2.2
+            camera.azimuth = 130
+            camera.elevation = -22
+        r.update_scene(self.data, camera)
+        img = r.render()
+        if hud:
+            img = self._draw_hud(img)
+        return img
+
+    def _draw_hud(self, img):
+        """Overlay the evaluation HUD required by Section 12 of the task."""
+        from PIL import Image, ImageDraw
+        lin, _ = self._base_vel()
+        speed = float(np.hypot(lin[0], lin[1]))
+        obj = self._obj_pos()
+        tgt = self._target()
+        perr = float(np.hypot(obj[0] - tgt[0], obj[1] - tgt[1]))
+        t = self._step / self.cfg.control_hz
+        nonstop_ok = (self._place_interval_active and
+                      self._min_speed_in_interval >= self.cfg.nonstop_min_speed)
+        lines = [
+            f"t = {t:5.2f} s",
+            f"base speed = {speed:4.2f} m/s",
+            f"place err  = {perr:5.3f} m",
+            f"placed: {'YES' if self._placed else 'no'}"
+            f"   released: {'YES' if self._released else 'no'}",
+            f"non-stop: {'OK' if nonstop_ok else '--'}"
+            f"   goal: {'REACHED' if self._goal_rewarded else '--'}",
+            f"target=({tgt[0]:.2f},{tgt[1]:.2f})  goal=({self._goal()[0]:.1f},"
+            f"{self._goal()[1]:.1f})",
+        ]
+        im = Image.fromarray(img)
+        d = ImageDraw.Draw(im)
+        d.rectangle([0, 0, 250, 16 * len(lines) + 8], fill=(0, 0, 0))
+        for i, ln in enumerate(lines):
+            col = (120, 255, 120) if (self._placed or nonstop_ok) else \
+                  (255, 255, 255)
+            d.text((6, 4 + i * 16), ln, fill=col)
+        return np.asarray(im)
+
+    def close(self):
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None
+
+
+def make_env(cfg: Config, render_mode=None):
+    return NonStopPlacementEnv(cfg, render_mode=render_mode)

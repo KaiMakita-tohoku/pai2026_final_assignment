@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- project-specific ---
+# virtual environment
+.venv/
+# generated experiment artifacts (models, videos, logs, plots)
+nonstop_placement/outputs/*
+!nonstop_placement/outputs/.gitkeep
