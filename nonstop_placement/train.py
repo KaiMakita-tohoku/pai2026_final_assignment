@@ -79,13 +79,15 @@ def make_env_fn(cfg_dict, seed):
 # ----------------------------------------------------------------------------
 CURRICULA = {
     "stage1": [
-        dict(name="L1", curr_start_reach=0.90),
-        dict(name="L2", curr_start_reach=0.80),
-        dict(name="L3", curr_start_reach=0.65),
-        dict(name="L4", curr_start_reach=0.50),
-        dict(name="L5", curr_start_reach=0.35),
-        dict(name="L6", curr_start_reach=0.20),
-        dict(name="L7", curr_start_reach=0.00),
+        dict(name="L1", curr_start_reach=0.95),
+        dict(name="L2", curr_start_reach=0.88),
+        dict(name="L3", curr_start_reach=0.80),
+        dict(name="L4", curr_start_reach=0.70),
+        dict(name="L5", curr_start_reach=0.58),
+        dict(name="L6", curr_start_reach=0.45),
+        dict(name="L7", curr_start_reach=0.30),
+        dict(name="L8", curr_start_reach=0.15),
+        dict(name="L9", curr_start_reach=0.00),
     ],
     "stage2": [
         dict(name="L1", curr_base_x=1.00, curr_start_reach=0.90, stage2_speed=0.05),
@@ -203,6 +205,14 @@ def train_curriculum(args):
         for k, v in lvl.items():
             if k != "name":
                 cfg_dict[k] = v
+        # evaluation uses the exact level config (clean); training may add a
+        # small jitter band so the policy generalises around each setting and
+        # transfers to the next level instead of overfitting one start.
+        eval_cfg = dict(cfg_dict)
+        if args.train_jitter_reach > 0 and "curr_start_reach" in lvl:
+            cfg_dict["curr_jitter_reach"] = args.train_jitter_reach
+        if args.train_jitter_base_x > 0 and "curr_base_x" in lvl:
+            cfg_dict["curr_jitter_base_x"] = args.train_jitter_base_x
         fns = [make_env_fn(cfg_dict, args.seed + 100 * li + i)
                for i in range(args.nenvs)]
         new_venv = (DummyVecEnv(fns) if args.nenvs == 1
@@ -227,7 +237,7 @@ def train_curriculum(args):
                         reset_num_timesteps=(model.num_timesteps == 0),
                         progress_bar=False)
             used += chunk
-            ev = evaluate_model(model, cfg_dict, n_episodes=args.eval_eps,
+            ev = evaluate_model(model, eval_cfg, n_episodes=args.eval_eps,
                                 seed_base=20000 + used, jitter=args.eval_jitter)
             history.append(dict(level=lvl["name"], steps_in_level=used,
                                 total_steps=int(model.num_timesteps), **ev))
@@ -362,6 +372,10 @@ def build_parser():
     p.add_argument("--promote_thresh", type=float, default=0.8)
     p.add_argument("--eval_jitter", action="store_true",
                    help="apply small start jitter during in-loop eval")
+    p.add_argument("--train_jitter_reach", type=float, default=0.0,
+                   help="jitter band on start_reach during curriculum training")
+    p.add_argument("--train_jitter_base_x", type=float, default=0.0,
+                   help="jitter band on base_x during curriculum training")
     p.add_argument("--stop_on_fail", action="store_true",
                    help="stop the curriculum if a Level is not solved")
     return p
