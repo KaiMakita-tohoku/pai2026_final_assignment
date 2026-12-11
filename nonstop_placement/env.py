@@ -261,11 +261,25 @@ class NonStopPlacementEnv(gym.Env):
         mujoco.mj_resetData(self.model, self.data)
 
         cfg = self.cfg
-        # base start pose. Stage 1 fixes the base alongside the target so the
-        # arm can reach it; stage 2/3 start at the origin and drive to the table.
-        bx, by, byaw = 0.0, 0.0, 0.0
+        # ---- base start pose (curriculum-aware) ----
+        # Stage 1 fixes the base alongside the target. Stage 2/3 start the base
+        # at a curriculum x (near the target early, at the origin at the final
+        # Level) and drive to the table. A tiny jitter is used only to probe
+        # robustness; it stays within physically placeable bounds.
+        tgt = np.array(cfg.place_target, float)
         if cfg.stage == "stage1":
-            bx = cfg.stage1_base_x
+            base_x = cfg.stage1_base_x
+        else:
+            if cfg.curr_base_x >= 0:
+                base_x = cfg.curr_base_x
+            elif cfg.curr_offset_from_target > 0:
+                base_x = tgt[0] - cfg.curr_offset_from_target
+            else:
+                base_x = 0.0
+        if cfg.curr_jitter_base_x > 0:
+            base_x += rng.uniform(-cfg.curr_jitter_base_x,
+                                  cfg.curr_jitter_base_x)
+        bx, by, byaw = base_x, 0.0, 0.0
         if cfg.randomize:
             bx += rng.uniform(-cfg.rand_base_xy, cfg.rand_base_xy)
             by += rng.uniform(-cfg.rand_base_xy, cfg.rand_base_xy)
@@ -281,23 +295,39 @@ class NonStopPlacementEnv(gym.Env):
         self.data.qpos[self.qadr["finger_left"]] = -0.016
         self.data.qpos[self.qadr["finger_right"]] = -0.016
 
-        # Stage-1 curriculum: start the arm part-way toward a placement-ready
-        # pose above the target so the fixed-base task is explorable. This only
-        # touches the Stage-1 start; the carry pose for driving is unchanged.
-        if cfg.stage == "stage1" and cfg.stage1_start_reach > 0:
+        # ---- arm start curriculum ----
+        # Start the arm part-way toward a placement-ready pose above the target
+        # so the task is explorable; anneal toward the plain carry pose at the
+        # final Level. curr_start_reach (>=0) overrides stage1_start_reach; for
+        # stage2/3 the placement pose is computed relative to the CURRENT base.
+        reach = cfg.curr_start_reach
+        if reach < 0 and cfg.stage == "stage1":
+            reach = cfg.stage1_start_reach
+        if reach < 0:
+            reach = 0.0
+        if cfg.curr_jitter_reach > 0:
+            reach = float(np.clip(
+                reach + rng.uniform(-cfg.curr_jitter_reach,
+                                    cfg.curr_jitter_reach), 0.0, 1.0))
+        if reach > 0:
             mujoco.mj_forward(self.model, self.data)
-            above = np.array(cfg.place_target, float)
+            above = tgt.copy()
             above[2] = cfg.table_top_z + cfg.object_half_z + 0.06
             q_place = self._reset_ik(above)
-            f = cfg.stage1_start_reach
             for k, j in enumerate(ARM_JOINTS):
                 q0 = CARRY_POSE[j]
-                self.data.qpos[self.qadr[j]] = (1 - f) * q0 + f * q_place[k]
+                self.data.qpos[self.qadr[j]] = (1 - reach) * q0 + \
+                    reach * q_place[k]
 
         # optional target/table randomization
         if cfg.randomize and cfg.rand_target_xy > 0:
             t = np.array(cfg.place_target, float)
             t[0] += rng.uniform(-cfg.rand_target_xy, cfg.rand_target_xy)
+            self.data.mocap_pos[self.mocap_target] = t
+        elif cfg.curr_jitter_target_x > 0:
+            t = np.array(cfg.place_target, float)
+            t[0] += rng.uniform(-cfg.curr_jitter_target_x,
+                                cfg.curr_jitter_target_x)
             self.data.mocap_pos[self.mocap_target] = t
 
         # place object at EE grasp center, settle a few steps with grip closing
@@ -330,6 +360,7 @@ class NonStopPlacementEnv(gym.Env):
         self._goal_rewarded = False
         self._collided_steps = 0
         self._light_contact_steps = 0
+        self._collision_ended = False
         self._in_place_interval = False
         self._place_interval_active = False
         self._min_speed_in_interval = np.inf
@@ -545,8 +576,21 @@ class NonStopPlacementEnv(gym.Env):
         # ---- collision: hard (harmful) vs soft (light graze) ----
         if collided:
             self._collided_steps += 1
-            r -= cfg.w_collision
-            comp["collision"] = comp.get("collision", 0) - cfg.w_collision
+            if cfg.collision_mode == "terminate":
+                # one-time penalty + end the episode. w_collision (>= the worst
+                # possible whole-episode time penalty) ensures crashing is never
+                # a cheap way to escape the per-step time cost, so no extra
+                # remaining-time term is needed (which would over-penalise and
+                # scare the policy away from the table).
+                if not self._collision_ended:
+                    self._collision_ended = True
+                    r -= cfg.w_collision
+                    comp["collision"] = comp.get("collision", 0) \
+                        - cfg.w_collision
+                    info["terminated"] = True
+            else:
+                r -= cfg.w_collision
+                comp["collision"] = comp.get("collision", 0) - cfg.w_collision
         elif light_contact:
             self._light_contact_steps += 1
             r -= cfg.w_collision_soft
@@ -663,6 +707,12 @@ class NonStopPlacementEnv(gym.Env):
             self._nonstop_ok = (
                 self._min_speed_in_interval >= cfg.nonstop_min_speed and
                 self._stop_time_in_interval <= 0.0)
+            # one-time bonus for a non-stop placement (placed AND never slowed
+            # below the threshold during the interval). Makes non-stop clearly
+            # beat stop-and-place without a raw speed reward.
+            if self._nonstop_ok:
+                r += cfg.w_nonstop_bonus
+                comp["nonstop_bonus"] = cfg.w_nonstop_bonus
 
         # ---- post-placement integrity: object must stay placed ----
         if self._placed:

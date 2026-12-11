@@ -37,6 +37,25 @@ class Config:
     # without changing the carry pose used for driving in stages 2/3.
     stage1_start_reach: float = 0.95
 
+    # ---- curriculum (shared controls for stage1/2/3 starts) ----
+    # These are set per Level by train.py; one env serves every Level so no
+    # per-Level files exist. Defaults reproduce the "hardest" (final) setting.
+    #   start_reach:  arm starts this fraction toward the placement pose
+    #                 (overrides stage1_start_reach when >= 0; -1 = disabled).
+    #   start_base_x: base start x for stage2/3 (meters). The base must still
+    #                 physically reach alongside the target. -1 = stage default.
+    #   start_offset_from_target: if set (>0), start_base_x is computed as
+    #                 (target_x - this) so the base begins this far before the
+    #                 target measured along the drive axis.
+    #   start_jitter_*: small uniform randomization of the start, used ONLY to
+    #                 measure robustness (kept within physically placeable bounds).
+    curr_start_reach: float = -1.0
+    curr_base_x: float = -1.0
+    curr_offset_from_target: float = -1.0
+    curr_jitter_base_x: float = 0.0    # m, +/- uniform on base start x
+    curr_jitter_reach: float = 0.0     # +/- uniform on start_reach fraction
+    curr_jitter_target_x: float = 0.0  # m, +/- uniform on target x (eval only)
+
     # ---- action space ----
     # Arm control mode: "joint" (direct joint position targets) or
     # "workspace" (policy commands EE dx,dy,dz,dpitch; IK solves joints).
@@ -82,12 +101,25 @@ class Config:
     # shaped penalty so the policy learns to avoid them.
     collision_force_thresh: float = 8.0
     w_collision_soft: float = 0.2      # small penalty for a light contact
+    # Harmful-collision handling:
+    #   "per_step"  - subtract w_collision every step a harmful contact occurs
+    #                 (large magnitudes if contact persists).
+    #   "terminate" - subtract w_collision ONCE and end the episode. A small
+    #                 remaining-time penalty is added so ending early by
+    #                 crashing is not a cheap way to dodge the time penalty.
+    collision_mode: str = "terminate"
 
     # ---- reward weights ----
     w_place_progress: float = 3.0      # potential-based approach to target
     w_goal_progress: float = 0.8       # potential-based approach to goal (gated)
     w_place_success: float = 20.0      # one-time placement bonus
     w_goal_success: float = 15.0       # one-time goal-reached bonus
+    # One-time bonus awarded only when a placement SUCCEEDS *and* the non-stop
+    # condition held throughout the placement interval (base never dropped
+    # below nonstop_min_speed). This makes a correct non-stop placement clearly
+    # out-score an otherwise-identical stop-and-place, without a raw speed
+    # reward (which would tempt the policy to skip placing). Awarded once.
+    w_nonstop_bonus: float = 10.0
     w_collision: float = 8.0           # penalty per collision event
     w_bad_release: float = 10.0        # penalty for releasing far/high/fast
     w_drop: float = 12.0               # penalty for dropping the object

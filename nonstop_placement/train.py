@@ -8,6 +8,7 @@ during training (no renderer is created unless evaluate.py asks for one).
 """
 import os
 import argparse
+import json
 import numpy as np
 import torch
 
@@ -68,7 +69,88 @@ def make_env_fn(cfg_dict, seed):
     return _f
 
 
+# ----------------------------------------------------------------------------
+# Curriculum level tables (data, not code duplication). Each Level is a dict of
+# Config overrides. One env/one training script serves every Level.
+#   stage1: anneal the arm start from near-placement to the full carry pose.
+#   stage2: anneal base start x, arm start reach, and constant speed together,
+#           changing primarily one knob per step so causes stay separable.
+# The final Level of each is the real target condition.
+# ----------------------------------------------------------------------------
+CURRICULA = {
+    "stage1": [
+        dict(name="L1", curr_start_reach=0.90),
+        dict(name="L2", curr_start_reach=0.80),
+        dict(name="L3", curr_start_reach=0.65),
+        dict(name="L4", curr_start_reach=0.50),
+        dict(name="L5", curr_start_reach=0.35),
+        dict(name="L6", curr_start_reach=0.20),
+        dict(name="L7", curr_start_reach=0.00),
+    ],
+    "stage2": [
+        dict(name="L1", curr_base_x=1.00, curr_start_reach=0.90, stage2_speed=0.05),
+        dict(name="L2", curr_base_x=0.80, curr_start_reach=0.90, stage2_speed=0.10),
+        dict(name="L3", curr_base_x=0.50, curr_start_reach=0.50, stage2_speed=0.15),
+        dict(name="L4", curr_base_x=0.00, curr_start_reach=0.00, stage2_speed=0.20),
+    ],
+    "stage3": [
+        dict(name="L1", curr_base_x=0.90, curr_start_reach=0.80),
+        dict(name="L2", curr_base_x=0.50, curr_start_reach=0.50),
+        dict(name="L3", curr_base_x=0.20, curr_start_reach=0.20),
+        dict(name="L4", curr_base_x=0.00, curr_start_reach=0.00),
+    ],
+}
+
+
+def evaluate_model(model, cfg_dict, n_episodes=20, seed_base=10000,
+                   jitter=False):
+    """Quick in-loop evaluation: place-success rate over independent seeds.
+
+    When jitter is True a small physically-safe start variation is applied so
+    the score reflects robustness, not just the single fixed start.
+    """
+    place = nonstop = 0
+    errs = []
+    for ep in range(n_episodes):
+        cd = dict(cfg_dict)
+        cd["seed"] = seed_base + ep
+        if jitter:
+            cd["curr_jitter_base_x"] = max(cd.get("curr_jitter_base_x", 0.0),
+                                           0.05)
+            cd["curr_jitter_reach"] = max(cd.get("curr_jitter_reach", 0.0),
+                                          0.05)
+        env = NonStopPlacementEnv(Config(**cd))
+        obs, _ = env.reset(seed=cd["seed"])
+        info = {}
+        for _ in range(env.max_steps):
+            a, _ = model.predict(obs, deterministic=True)
+            obs, r, term, trunc, info = env.step(a)
+            if term or trunc:
+                break
+        place += int(info.get("place_success", False))
+        nonstop += int(info.get("nonstop_success", False))
+        o = env._obj_pos()
+        t = env._target()
+        errs.append(float(np.hypot(o[0] - t[0], o[1] - t[1])))
+        env.close()
+    return dict(place_rate=place / n_episodes,
+                nonstop_rate=nonstop / n_episodes,
+                mean_err=float(np.mean(errs)))
+
+
+def _make_model(venv, args):
+    return PPO(
+        "MlpPolicy", venv, device="cpu", seed=args.seed,
+        n_steps=args.n_steps, batch_size=args.batch_size,
+        n_epochs=args.n_epochs,
+        gamma=0.99, gae_lambda=0.95, clip_range=0.2, ent_coef=args.ent_coef,
+        learning_rate=3e-4, policy_kwargs=dict(net_arch=[128, 128]),
+        verbose=0,
+    )
+
+
 def train(args):
+    """Single-condition training (no curriculum)."""
     torch.set_num_threads(max(1, args.torch_threads))
     cfg = Config(stage=args.stage, arm_control=args.arm_control,
                  stage2_speed=args.speed, seed=args.seed)
@@ -76,19 +158,10 @@ def train(args):
 
     fns = [make_env_fn(cfg_dict, args.seed + i) for i in range(args.nenvs)]
     venv = DummyVecEnv(fns) if args.nenvs == 1 else SubprocVecEnv(fns)
-
-    model = PPO(
-        "MlpPolicy", venv, device="cpu", seed=args.seed,
-        n_steps=args.n_steps, batch_size=args.batch_size, n_epochs=args.n_epochs,
-        gamma=0.99, gae_lambda=0.95, clip_range=0.2, ent_coef=args.ent_coef,
-        learning_rate=3e-4,
-        policy_kwargs=dict(net_arch=[128, 128]),
-        verbose=1,
-    )
+    model = _make_model(venv, args)
     cb = SuccessLogger()
     model.learn(total_timesteps=args.timesteps, callback=cb,
                 progress_bar=False)
-
     tag = f"{args.stage}_{args.arm_control}_s{args.seed}"
     model_path = os.path.join(OUT, f"ppo_{tag}.zip")
     model.save(model_path)
@@ -98,6 +171,89 @@ def train(args):
     if args.plots:
         _plot_training(os.path.join(OUT, f"train_log_{tag}.npz"),
                        os.path.join(OUT, f"train_curve_{tag}.png"))
+    return model_path
+
+
+def train_curriculum(args):
+    """Run a stage's curriculum: train each Level in turn on ONE continuously
+    updated policy, promoting to the next Level only after the place-success
+    rate reaches the promotion threshold on two consecutive independent evals.
+    Weights are reused only WITHIN the stage (never across stages)."""
+    torch.set_num_threads(max(1, args.torch_threads))
+    levels = CURRICULA[args.stage]
+    tag = f"{args.stage}_{args.arm_control}_s{args.seed}"
+    history = []          # per-eval records for the curriculum log
+    agg_log = SuccessLogger()  # accumulates episodes across all levels
+    model = None
+    venv = None
+
+    base_cfg = Config(stage=args.stage, arm_control=args.arm_control,
+                      seed=args.seed).__dict__.copy()
+
+    for li, lvl in enumerate(levels):
+        cfg_dict = dict(base_cfg)
+        for k, v in lvl.items():
+            if k != "name":
+                cfg_dict[k] = v
+        fns = [make_env_fn(cfg_dict, args.seed + 100 * li + i)
+               for i in range(args.nenvs)]
+        new_venv = (DummyVecEnv(fns) if args.nenvs == 1
+                    else SubprocVecEnv(fns))
+        if model is None:
+            venv = new_venv
+            model = _make_model(venv, args)
+        else:
+            if venv is not None:
+                venv.close()
+            venv = new_venv
+            model.set_env(venv)
+
+        print(f"\n=== {args.stage} curriculum {lvl['name']} "
+              f"{ {k: v for k, v in lvl.items() if k != 'name'} } ===")
+        consec = 0
+        used = 0
+        chunk = args.level_chunk
+        promoted = False
+        while used < args.level_budget:
+            model.learn(total_timesteps=chunk, callback=agg_log,
+                        reset_num_timesteps=(model.num_timesteps == 0),
+                        progress_bar=False)
+            used += chunk
+            ev = evaluate_model(model, cfg_dict, n_episodes=args.eval_eps,
+                                seed_base=20000 + used, jitter=args.eval_jitter)
+            history.append(dict(level=lvl["name"], steps_in_level=used,
+                                total_steps=int(model.num_timesteps), **ev))
+            print(f"  {lvl['name']} steps={used:>7} "
+                  f"place={ev['place_rate']*100:5.1f}% "
+                  f"nonstop={ev['nonstop_rate']*100:5.1f}% "
+                  f"err={ev['mean_err']:.3f}")
+            if ev["place_rate"] >= args.promote_thresh:
+                consec += 1
+                if consec >= 2:
+                    promoted = True
+                    break
+            else:
+                consec = 0
+        status = "PROMOTED" if promoted else "BUDGET-EXHAUSTED"
+        print(f"  -> {lvl['name']} {status} after {used} steps")
+        if not promoted and args.stop_on_fail:
+            print(f"  stopping curriculum: {lvl['name']} not solved within "
+                  f"its budget.")
+            break
+
+    model_path = os.path.join(OUT, f"ppo_{tag}.zip")
+    model.save(model_path)
+    agg_log.save(os.path.join(OUT, f"train_log_{tag}.npz"))
+    with open(os.path.join(OUT, f"curriculum_{tag}.json"), "w") as f:
+        json.dump(history, f, indent=2)
+    if venv is not None:
+        venv.close()
+    print(f"\nsaved model -> {model_path}")
+    if args.plots:
+        _plot_training(os.path.join(OUT, f"train_log_{tag}.npz"),
+                       os.path.join(OUT, f"train_curve_{tag}.png"))
+        _plot_curriculum(history,
+                         os.path.join(OUT, f"curriculum_curve_{tag}.png"))
     return model_path
 
 
@@ -134,25 +290,73 @@ def _plot_training(npz_path, out_png):
     print(f"saved training curve -> {out_png}")
 
 
+def _plot_curriculum(history, out_png):
+    if not history:
+        return
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    ts = [h["total_steps"] for h in history]
+    pr = [h["place_rate"] for h in history]
+    ns = [h["nonstop_rate"] for h in history]
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.plot(ts, pr, "-o", label="place rate")
+    ax.plot(ts, ns, "-s", label="non-stop rate")
+    # mark level boundaries
+    seen = set()
+    for h in history:
+        if h["level"] not in seen:
+            seen.add(h["level"])
+            ax.axvline(h["total_steps"], ls=":", c="gray", alpha=0.5)
+            ax.text(h["total_steps"], 1.02, h["level"], fontsize=8)
+    ax.set_xlabel("total timesteps")
+    ax.set_ylabel("eval success rate")
+    ax.set_ylim(-0.05, 1.1)
+    ax.legend()
+    ax.set_title("curriculum progression")
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=110)
+    plt.close(fig)
+    print(f"saved curriculum curve -> {out_png}")
+
+
 def build_parser():
     p = argparse.ArgumentParser(description="PPO training (CPU)")
     p.add_argument("--stage", default="stage1",
                    choices=["stage1", "stage2", "stage3"])
-    p.add_argument("--arm_control", default="workspace",
+    p.add_argument("--arm_control", default="joint",
                    choices=["workspace", "joint"])
     p.add_argument("--speed", type=float, default=0.2,
-                   help="constant base speed for stage2")
-    p.add_argument("--timesteps", type=int, default=30000)
-    p.add_argument("--nenvs", type=int, default=4)
+                   help="constant base speed for stage2 (single-run only)")
+    p.add_argument("--timesteps", type=int, default=300000,
+                   help="budget for a single-condition run")
+    p.add_argument("--nenvs", type=int, default=8)
     p.add_argument("--n_steps", type=int, default=1024)
     p.add_argument("--batch_size", type=int, default=512)
     p.add_argument("--n_epochs", type=int, default=6)
     p.add_argument("--torch_threads", type=int, default=1)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--ent_coef", type=float, default=0.01)
+    p.add_argument("--ent_coef", type=float, default=0.02)
     p.add_argument("--plots", action="store_true")
+    # curriculum controls
+    p.add_argument("--curriculum", action="store_true",
+                   help="run the stage's curriculum with auto promotion")
+    p.add_argument("--level_budget", type=int, default=250000,
+                   help="max steps per Level before giving up on promotion")
+    p.add_argument("--level_chunk", type=int, default=25000,
+                   help="steps between in-loop evaluations")
+    p.add_argument("--eval_eps", type=int, default=20)
+    p.add_argument("--promote_thresh", type=float, default=0.8)
+    p.add_argument("--eval_jitter", action="store_true",
+                   help="apply small start jitter during in-loop eval")
+    p.add_argument("--stop_on_fail", action="store_true",
+                   help="stop the curriculum if a Level is not solved")
     return p
 
 
 if __name__ == "__main__":
-    train(build_parser().parse_args())
+    args = build_parser().parse_args()
+    if args.curriculum:
+        train_curriculum(args)
+    else:
+        train(args)

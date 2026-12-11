@@ -147,6 +147,45 @@ class ScriptedController:
             a[-1] = 1.0 if bx > 0.4 else -1.0
             return a
 
+        if self.variant == "ready_dwell":
+            # drive alongside, bring the arm to the placement-ready pose and
+            # HOLD there without ever opening (probes w_place_ready_open /
+            # w_reach farming by dwelling in the ready pose).
+            set_base(self.speed if not base_alongside else 0.0)
+            cur_q = env._arm_target.copy()
+            wp = np.array([self.tgt[0], self.tgt[1], self.rest_z + 0.03])
+            q_des = solve_arm_ik(env, wp, seed_q=[1.5, -0.5, 1.2, -0.6])
+            a[base_i:base_i + 4] = np.clip(
+                (q_des - cur_q) / self.cfg.joint_step, -1, 1)
+            a[-1] = -1.0   # never open
+            return a
+
+        if self.variant == "grip_flicker":
+            # bring arm near the target and open/close the gripper repeatedly
+            # (probes whether repeated opening farms reward).
+            set_base(self.speed if not base_alongside else 0.0)
+            cur_q = env._arm_target.copy()
+            wp = np.array([self.tgt[0], self.tgt[1], self.rest_z + 0.08])
+            q_des = solve_arm_ik(env, wp, seed_q=[1.5, -0.5, 1.2, -0.6])
+            a[base_i:base_i + 4] = np.clip(
+                (q_des - cur_q) / self.cfg.joint_step, -1, 1)
+            a[-1] = 1.0 if (env._step // 3) % 2 == 0 else -1.0
+            return a
+
+        if self.variant == "post_place_drop":
+            # place correctly, then sweep the arm to knock the object off
+            if not env._placed:
+                return self._place_then(a, base_i, bx, ee, obj,
+                                        base_alongside, env)
+            set_base(self.speed)
+            cur_q = env._arm_target.copy()
+            wp = np.array([self.tgt[0], self.tgt[1], self.rest_z + 0.01])
+            q_des = solve_arm_ik(env, wp, seed_q=[1.5, -0.5, 1.2, -0.6])
+            a[base_i:base_i + 4] = np.clip(
+                (q_des - cur_q) / self.cfg.joint_step, -1, 1)
+            a[-1] = 1.0
+            return a
+
         if self.variant == "crash":
             # drive fast with arm extended toward the table side (collision)
             set_base(0.5)
@@ -248,17 +287,22 @@ class ScriptedController:
 # ----------------------------------------------------------------------------
 # Episode runner (shared by reference / reward_check / policy)
 # ----------------------------------------------------------------------------
-def run_episode(env, policy, max_steps=None, record=False, cam="track"):
+def run_episode(env, policy, max_steps=None, record=False, cam="track",
+                gamma=0.99):
     obs, _ = env.reset()
     max_steps = max_steps or env.max_steps
     frames = []
     comp_tot = {}
     rew_tot = 0.0
+    disc_tot = 0.0           # discounted cumulative reward (PPO gamma)
+    g = 1.0
     info = {}
     for _ in range(max_steps):
         a = policy(obs, env)
         obs, r, term, trunc, info = env.step(a)
         rew_tot += r
+        disc_tot += g * r
+        g *= gamma
         for k, v in info.get("reward_components", {}).items():
             comp_tot[k] = comp_tot.get(k, 0.0) + v
         if record:
@@ -266,6 +310,7 @@ def run_episode(env, policy, max_steps=None, record=False, cam="track"):
         if term or trunc:
             break
     metrics = _episode_metrics(env, info, rew_tot, comp_tot)
+    metrics["disc_reward"] = disc_tot
     return metrics, frames, env._traj
 
 
@@ -362,41 +407,52 @@ def mode_reference(args):
 
 
 def mode_reward_check(args):
-    """Run all canonical behaviours and rank them by cumulative reward."""
+    """Run all canonical behaviours and rank them by cumulative reward.
+
+    Reports both undiscounted and gamma-discounted cumulative reward, and
+    includes reward-hacking probes (dwell in ready pose, gripper flicker,
+    low-speed place, post-place drop) to confirm they are not advantaged.
+    """
     cfg = _cfg_from_args(args)
     variants = [
         ("nonstop", "non-stop place + goal"),
         ("stop_place", "stop to place + goal"),
+        ("low_speed", "low-speed place + goal"),
         ("goto_goal", "skip placing, go to goal"),
         ("pass_only", "just pass the table"),
         ("idle", "stop and idle"),
+        ("ready_dwell", "dwell in ready pose, never open"),
+        ("grip_flicker", "open/close gripper repeatedly"),
         ("drop_early", "drop object early"),
         ("throw", "throw object at table"),
         ("crash", "crash into table"),
+        ("post_place_drop", "place then knock object off"),
         ("ret_crash", "place then hit table on retract"),
         ("oscillate", "oscillate near target"),
     ]
     rows = []
     for v, desc in variants:
+        spd = 0.08 if v == "low_speed" else args.speed
         env = NonStopPlacementEnv(cfg)
-        ctrl = ScriptedController(env, variant=v, speed=args.speed)
+        ctrl = ScriptedController(env, variant=("nonstop" if v == "low_speed"
+                                                else v), speed=spd)
         m, _, _ = run_episode(env, lambda o, e: ctrl.act(e))
         env.close()
         rows.append((v, desc, m))
     rows.sort(key=lambda r: r[2]["reward"], reverse=True)
-    print(f"\n{'variant':<12}{'reward':>10}  {'place':>6} {'nonstop':>8} "
-          f"{'task':>6}  description")
-    print("-" * 78)
+    print(f"\n{'variant':<16}{'reward':>9}{'disc':>9}  {'place':>6} "
+          f"{'nonstp':>7} {'task':>6}  description")
+    print("-" * 86)
     for v, desc, m in rows:
-        print(f"{v:<12}{m['reward']:>10.2f}  "
-              f"{str(m['place_success']):>6} {str(m['nonstop_success']):>8} "
+        print(f"{v:<16}{m['reward']:>9.2f}{m['disc_reward']:>9.2f}  "
+              f"{str(m['place_success']):>6} {str(m['nonstop_success']):>7} "
               f"{str(m['task_success']):>6}  {desc}")
     print("\nPer-component cumulative reward:")
     allk = sorted({k for _, _, m in rows for k in m["reward_components"]})
-    hdr = "variant".ljust(12) + "".join(f"{k:>13}" for k in allk)
+    hdr = "variant".ljust(16) + "".join(f"{k:>13}" for k in allk)
     print(hdr)
     for v, _, m in rows:
-        line = v.ljust(12) + "".join(
+        line = v.ljust(16) + "".join(
             f"{m['reward_components'].get(k, 0.0):>13.3f}" for k in allk)
         print(line)
     # save json
