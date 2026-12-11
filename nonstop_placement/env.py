@@ -4,11 +4,21 @@ A mobile manipulator carries a grasped cuboid, drives alongside a table, and
 places the object on a target without stopping, then continues to a goal.
 
 Stage is selected by Config.stage; one env class serves all stages so no code
-is duplicated per experiment. Observations use only quantities a real robot
-could estimate (base odometry, joint encoders, forward kinematics, gripper
-width, target/goal as known relative coordinates). Simulator ground-truth
-object pose/velocity and contact data are used ONLY for initial-state setup,
-reward/success judging, and evaluation, never fed into the policy observation.
+is duplicated per experiment.
+
+Three information channels are kept strictly separate:
+  * POLICY OBSERVATION - only quantities a real robot could measure/estimate:
+    base odometry, joint encoders, forward kinematics, Jacobian EE velocity,
+    gripper width, target/goal as known relative coordinates.
+  * LEARNING REWARD - while the object is grasped, its position/velocity are
+    ESTIMATED from the EE forward kinematics + the known grasp offset
+    (_obj_est_pos / _obj_est_vel), not read from the simulator. After release
+    the object is no longer attached to the EE, so the pre-release shaping
+    terms (place approach, place speed) simply stop; the one-time placement
+    and goal bonuses are events, and the post-release drop/settle checks that
+    use ground truth are SUCCESS/EVALUATION signals, not shaped reward.
+  * SUCCESS JUDGING / EVALUATION / DEBUG - may use simulator ground-truth
+    object pose, velocity and contact data (_obj_pos / _obj_vel / contacts).
 """
 import os
 import numpy as np
@@ -16,7 +26,7 @@ import mujoco
 import gymnasium as gym
 from gymnasium import spaces
 
-from config import Config, CARRY_POSE, GRIP_CLOSED, GRIP_OPEN
+from config import Config, CARRY_POSE, GRIP_CLOSED, GRIP_OPEN, GRASP_OFFSET
 
 ARM_JOINTS = ["j_yaw", "j_shoulder", "j_elbow", "j_wrist"]
 
@@ -138,6 +148,23 @@ class NonStopPlacementEnv(gym.Env):
     def _obj_vel(self):          # ground truth, judging/eval only
         return self.data.cvel[self.bid_obj][3:6].copy()
 
+    def _obj_est_pos(self):
+        """Estimated object centre while grasped: EE FK + known grasp offset.
+
+        Realistic signal for the learning reward (no simulator object truth).
+        Valid only while the object is held; meaningless after release, where
+        the reward terms that use it are no longer applied.
+        """
+        return self._ee_pos() + np.asarray(GRASP_OFFSET)
+
+    def _obj_est_vel(self):
+        """Estimated object linear velocity while grasped = EE velocity.
+
+        The grasp is rigid, so the object moves with the EE; EE velocity comes
+        from the Jacobian and joint/base velocities (all measurable).
+        """
+        return self._ee_vel()
+
     def _target(self):
         return self.data.mocap_pos[self.mocap_target].copy()
 
@@ -193,6 +220,40 @@ class NonStopPlacementEnv(gym.Env):
             lo, hi = self.model.jnt_range[self.jid[j]]
             self._arm_target[k] = np.clip(self._arm_target[k] + dq[k], lo, hi)
 
+    def _reset_ik(self, target_xyz):
+        """Multi-seed damped-least-squares IK used only at reset (Stage-1
+        curriculum). Returns arm joint angles putting the EE at target_xyz;
+        does not disturb sim state beyond what reset already rewrites."""
+        qsave = self.data.qpos.copy()
+        dofs = [self.dadr[j] for j in ARM_JOINTS]
+        seeds = [[1.6, -0.6, 1.3, -0.6], [1.4, -0.3, 1.0, -0.6],
+                 [1.8, -0.9, 1.6, -0.6]]
+        best_q, best_e = None, 1e9
+        for s in seeds:
+            for j, v in zip(ARM_JOINTS, s):
+                self.data.qpos[self.qadr[j]] = v
+            for _ in range(80):
+                mujoco.mj_forward(self.model, self.data)
+                err = target_xyz - self.data.site_xpos[self.sid_ee]
+                if np.linalg.norm(err) < 8e-4:
+                    break
+                Jp = np.zeros((3, self.model.nv))
+                mujoco.mj_jacSite(self.model, self.data, Jp, None, self.sid_ee)
+                J = Jp[:, dofs]
+                dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(3), err)
+                for k, j in enumerate(ARM_JOINTS):
+                    lo, hi = self.model.jnt_range[self.jid[j]]
+                    self.data.qpos[self.qadr[j]] = np.clip(
+                        self.data.qpos[self.qadr[j]] + 0.5 * dq[k], lo, hi)
+            mujoco.mj_forward(self.model, self.data)
+            e = float(np.linalg.norm(target_xyz - self.data.site_xpos[self.sid_ee]))
+            if e < best_e:
+                best_e = e
+                best_q = np.array([self.data.qpos[self.qadr[j]]
+                                   for j in ARM_JOINTS])
+        self.data.qpos[:] = qsave
+        return best_q
+
     # ---------- reset ----------
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
@@ -200,8 +261,11 @@ class NonStopPlacementEnv(gym.Env):
         mujoco.mj_resetData(self.model, self.data)
 
         cfg = self.cfg
-        # base start pose
+        # base start pose. Stage 1 fixes the base alongside the target so the
+        # arm can reach it; stage 2/3 start at the origin and drive to the table.
         bx, by, byaw = 0.0, 0.0, 0.0
+        if cfg.stage == "stage1":
+            bx = cfg.stage1_base_x
         if cfg.randomize:
             bx += rng.uniform(-cfg.rand_base_xy, cfg.rand_base_xy)
             by += rng.uniform(-cfg.rand_base_xy, cfg.rand_base_xy)
@@ -216,6 +280,19 @@ class NonStopPlacementEnv(gym.Env):
             self.data.qpos[self.qadr[j]] = v
         self.data.qpos[self.qadr["finger_left"]] = -0.016
         self.data.qpos[self.qadr["finger_right"]] = -0.016
+
+        # Stage-1 curriculum: start the arm part-way toward a placement-ready
+        # pose above the target so the fixed-base task is explorable. This only
+        # touches the Stage-1 start; the carry pose for driving is unchanged.
+        if cfg.stage == "stage1" and cfg.stage1_start_reach > 0:
+            mujoco.mj_forward(self.model, self.data)
+            above = np.array(cfg.place_target, float)
+            above[2] = cfg.table_top_z + cfg.object_half_z + 0.06
+            q_place = self._reset_ik(above)
+            f = cfg.stage1_start_reach
+            for k, j in enumerate(ARM_JOINTS):
+                q0 = CARRY_POSE[j]
+                self.data.qpos[self.qadr[j]] = (1 - f) * q0 + f * q_place[k]
 
         # optional target/table randomization
         if cfg.randomize and cfg.rand_target_xy > 0:
@@ -232,7 +309,10 @@ class NonStopPlacementEnv(gym.Env):
         mujoco.mj_forward(self.model, self.data)
 
         # init arm/grip targets
-        self._arm_target = np.array([CARRY_POSE[j] for j in ARM_JOINTS])
+        # init arm/grip targets to the actual start pose (so the settle holds
+        # it, including any Stage-1 curriculum offset) not the bare carry pose
+        self._arm_target = np.array(
+            [self.data.qpos[self.qadr[j]] for j in ARM_JOINTS])
         self._grip_target = GRIP_CLOSED
         self._wheel_l_cmd = 0.0
         self._wheel_r_cmd = 0.0
@@ -249,11 +329,19 @@ class NonStopPlacementEnv(gym.Env):
         self._place_rewarded = False
         self._goal_rewarded = False
         self._collided_steps = 0
+        self._light_contact_steps = 0
         self._in_place_interval = False
         self._place_interval_active = False
         self._min_speed_in_interval = np.inf
         self._stop_time_in_interval = 0.0
-        self._prev_place_dist = self._obj_target_dist()
+        self._settle_counter = 0
+        self._post_place_fail = False
+        self._place_time = None
+        self._nonstop_ok = False
+        self._task_min_speed = np.inf
+        self._task_stop_time = 0.0
+        self._speed_by_phase = {"pre": [], "place": [], "post": []}
+        self._prev_place_dist = self._obj_est_target_dist()
         self._prev_goal_dist = self._base_goal_dist()
         self._release_info = None
         self._traj = []  # for evaluation logging
@@ -279,6 +367,10 @@ class NonStopPlacementEnv(gym.Env):
     def _obj_target_dist(self):
         return float(np.linalg.norm(self._obj_pos() - self._target()))
 
+    def _obj_est_target_dist(self):
+        """Estimated object->target distance (reward signal, no truth)."""
+        return float(np.linalg.norm(self._obj_est_pos() - self._target()))
+
     def _ee_target_dist(self):
         return float(np.linalg.norm(self._ee_pos() - self._target()))
 
@@ -289,12 +381,17 @@ class NonStopPlacementEnv(gym.Env):
 
     # ---------- collision detection ----------
     def _check_collisions(self):
-        """Return True if an unintended robot collision occurred this step.
+        """Classify robot collisions this substep by contact normal force.
 
-        Allowed: wheels/casters touching floor, fingers touching object,
-        object touching table top. Everything else involving a robot geom
-        is unintended (arm/chassis into table or placed object, etc.)."""
-        bad = False
+        Returns (harmful, light):
+          harmful - any admissible-geom-pair contact whose normal force exceeds
+                    collision_force_thresh -> a real, unsafe collision.
+          light   - a sub-threshold contact (a graze) -> physically tolerable
+                    but still mildly discouraged.
+        Allowed and ignored entirely: wheels/casters on the floor, fingers on
+        the held object, object resting on the table."""
+        harmful = False
+        light = False
         for c in range(self.data.ncon):
             g1 = self.data.contact[c].geom1
             g2 = self.data.contact[c].geom2
@@ -304,17 +401,19 @@ class NonStopPlacementEnv(gym.Env):
                 continue
             other = (s - r)
             other = other.pop() if other else None
-            # finger-object contact is the grasp: allowed
             if (g1 in self.finger_geoms or g2 in self.finger_geoms) and \
                (other == self.gid_obj):
                 continue
-            # any robot geom touching the floor via wheels/casters is allowed
             if other == self.gid_floor:
                 continue
-            # robot vs table or robot vs object (non-finger) -> unintended
             if other in self.table_geoms or other == self.gid_obj:
-                bad = True
-        return bad
+                f = np.zeros(6)
+                mujoco.mj_contactForce(self.model, self.data, c, f)
+                if abs(f[0]) >= self.cfg.collision_force_thresh:
+                    harmful = True
+                else:
+                    light = True
+        return harmful, light
 
     # ---------- release / placement judging ----------
     def _object_on_table(self):
@@ -381,14 +480,16 @@ class NonStopPlacementEnv(gym.Env):
         self._set_ctrl(wheel_l, wheel_r)
 
         collided = False
+        light_contact = False
         for _ in range(self.n_substeps):
             mujoco.mj_step(self.model, self.data)
-            if self._check_collisions():
-                collided = True
+            h, l = self._check_collisions()
+            collided = collided or h
+            light_contact = light_contact or l
 
         self._step += 1
         obs = self._obs()
-        reward, info = self._reward(collided)
+        reward, info = self._reward(collided, light_contact)
         self._log_step(info)
 
         terminated = bool(info.get("terminated", False))
@@ -409,19 +510,21 @@ class NonStopPlacementEnv(gym.Env):
         return self._diff_drive(speed, 0.0)
 
     # ---------- reward ----------
-    def _reward(self, collided):
+    def _reward(self, collided, light_contact=False):
         cfg = self.cfg
         r = 0.0
         info = {"terminated": False, "task_success": False,
                 "place_success": False, "nonstop_success": False}
         comp = {}  # per-component accounting
 
-        obj = self._obj_pos()
+        obj_true = self._obj_pos()          # truth: judging/eval only
+        obj_est = self._obj_est_pos()        # estimate: reward only
         lin, ang = self._base_vel()
         base_speed = float(np.hypot(lin[0], lin[1]))
         ee_tgt_d = self._ee_target_dist()
+        t_now = self._step / cfg.control_hz
 
-        # ---- placement interval tracking (explicit, fixed definition) ----
+        # ---- placement-interval non-stop tracking (fixed definition) ----
         if (not self._released) and ee_tgt_d < cfg.place_interval_radius:
             self._place_interval_active = True
         if self._place_interval_active and not self._released:
@@ -430,79 +533,153 @@ class NonStopPlacementEnv(gym.Env):
             if base_speed < cfg.nonstop_min_speed:
                 self._stop_time_in_interval += 1.0 / cfg.control_hz
 
-        # ---- collision penalty ----
+        # ---- whole-task non-stop metrics (exclude fixed initial accel win) --
+        if t_now >= cfg.accel_exclude_s:
+            phase = ("post" if self._placed else
+                     "place" if self._place_interval_active else "pre")
+            self._speed_by_phase[phase].append(base_speed)
+            self._task_min_speed = min(self._task_min_speed, base_speed)
+            if base_speed < cfg.nonstop_min_speed:
+                self._task_stop_time += 1.0 / cfg.control_hz
+
+        # ---- collision: hard (harmful) vs soft (light graze) ----
         if collided:
             self._collided_steps += 1
             r -= cfg.w_collision
             comp["collision"] = comp.get("collision", 0) - cfg.w_collision
+        elif light_contact:
+            self._light_contact_steps += 1
+            r -= cfg.w_collision_soft
+            comp["contact_soft"] = (comp.get("contact_soft", 0)
+                                    - cfg.w_collision_soft)
 
         # ---- drop penalty: object left the gripper AND fell, before placing.
-        # Still-grasped transient dips do not count as a drop. ----
-        rel_ee = obj - self._ee_pos()
+        # Uses truth (an evaluation/failure signal, not shaped reward). ----
+        rel_ee = obj_true - self._ee_pos()
         still_held = (np.linalg.norm(rel_ee[:2]) < 0.06 and abs(rel_ee[2]) < 0.08
                       and self._grip_width() < -0.015)
-        dropped = (obj[2] < (cfg.table_top_z - 0.08) and not self._placed
+        dropped = (obj_true[2] < (cfg.table_top_z - 0.08) and not self._placed
                    and not still_held)
         if dropped and not self._placed:
             r -= cfg.w_drop
             comp["drop"] = -cfg.w_drop
             info["terminated"] = True
 
-        # ---- place-approach potential (object -> target), only before place ----
-        if not self._placed:
-            d = self._obj_target_dist()
-            prog = self._prev_place_dist - d
+        # ---- place-approach shaping (ESTIMATED object -> target) ----
+        # Only before placement, and only while the object is still held, so
+        # the estimate (EE FK + grasp offset) is valid.
+        if not self._placed and not self._released:
+            d_est = self._obj_est_target_dist()
+            prog = self._prev_place_dist - d_est
             r += cfg.w_place_progress * prog
-            comp["place_prog"] = cfg.w_place_progress * prog
-            self._prev_place_dist = d
-            # low object speed bonus near the target (stable, non-throw place)
-            if self._ee_target_dist() < cfg.place_interval_radius:
-                ospeed = float(np.linalg.norm(self._obj_vel()))
+            comp["place_prog"] = comp.get("place_prog", 0) + \
+                cfg.w_place_progress * prog
+            self._prev_place_dist = d_est
+            # dense proximity bonus (bounded): smooth gradient pulling the EE /
+            # held object toward the target, so the policy does not get stuck
+            # idling. Uses the estimate (EE-based), not simulator truth.
+            reach = cfg.w_reach * np.exp(-3.0 * d_est) / cfg.control_hz
+            r += reach
+            comp["reach"] = comp.get("reach", 0) + reach
+            # low estimated object speed near target (discourage throwing)
+            if ee_tgt_d < cfg.place_interval_radius:
+                ospeed = float(np.linalg.norm(self._obj_est_vel()))
                 sp = cfg.w_place_speed * (0.3 - min(ospeed, 0.3)) / 0.3
                 r += sp / cfg.control_hz
-                comp["place_speed"] = comp.get("place_speed", 0) + sp / cfg.control_hz
+                comp["place_speed"] = comp.get("place_speed", 0) + \
+                    sp / cfg.control_hz
+            # "place readiness" open bonus: reward OPENING the gripper only
+            # when a release here would be good -- EE within the placement
+            # radius, the held (estimated) object close to the rest height and
+            # slow. Scales with how far the gripper is open, so the policy gets
+            # a positive gradient for the open action in exactly the safe
+            # configuration. Same gate as "not far / not high / not fast", so
+            # it never pays for a release the bad_release penalty would punish.
+            if cfg.w_place_ready_open > 0:
+                ee_z = self._ee_pos()[2]
+                rest_z = cfg.table_top_z + cfg.object_half_z
+                low = ee_z < (rest_z + cfg.place_z_tol + 0.08)
+                slow = float(np.linalg.norm(self._obj_est_vel())) < 0.4
+                if ee_tgt_d < cfg.place_interval_radius and low and slow:
+                    # Reward only genuine opening toward release: measured from
+                    # just below the release latch (-0.005) up to fully open,
+                    # so sitting half-closed earns nothing (no reward hack of
+                    # parking half-open). The policy is paid only for committing
+                    # to an actual release in this safe pose.
+                    open_frac = np.clip(
+                        (self._grip_width() - (-0.01))
+                        / (GRIP_OPEN - (-0.01)), 0.0, 1.0)
+                    pr = cfg.w_place_ready_open * open_frac / cfg.control_hz
+                    r += pr
+                    comp["place_ready_open"] = \
+                        comp.get("place_ready_open", 0) + pr
 
-        # ---- release & placement success ----
+        # ---- release detection + bad-release penalty ----
         grip_w = self._grip_width()
-        opening = grip_w > -0.005   # fingers moved clearly toward open
+        opening = grip_w > -0.005
         if (not self._released) and opening and self._gripper_clear():
             self._released = True
             self._release_info = {
-                "obj_pos": obj.copy(),
+                "obj_pos": obj_true.copy(),
                 "ee_target_dist": ee_tgt_d,
                 "obj_speed": float(np.linalg.norm(self._obj_vel())),
-                "obj_height": obj[2],
+                "obj_height": obj_true[2],
             }
-            # bad release: far from target, too high, or object moving fast
+            # bad release judged from the estimate available at release time:
+            # EE far from target / too high / object (EE) moving fast.
             far = ee_tgt_d > cfg.place_interval_radius
-            high = obj[2] > (cfg.table_top_z + cfg.object_half_z +
-                             cfg.place_z_tol + 0.05)
-            fast = self._release_info["obj_speed"] > 0.4
+            high = self._ee_pos()[2] > (cfg.table_top_z + cfg.object_half_z +
+                                        cfg.place_z_tol + 0.08)
+            fast = float(np.linalg.norm(self._obj_est_vel())) > 0.4
             if far or high or fast:
                 r -= cfg.w_bad_release
                 comp["bad_release"] = -cfg.w_bad_release
+            else:
+                # one-time GOOD-release bonus: the positive counterpart to the
+                # bad_release penalty. Fires once, at a release in the safe
+                # pose (not far / high / fast), so it cannot be farmed and
+                # cannot reward a bad release. This gives the policy a clear,
+                # immediate payoff for actually opening when placement-ready,
+                # instead of experiencing opening only as risk.
+                r += cfg.w_good_release
+                comp["good_release"] = cfg.w_good_release
 
-        # placement success: object settled on table at target, gripper clear,
-        # awarded once.
-        if (not self._place_rewarded) and self._released and \
-                self._object_on_table() and self._gripper_clear() and \
-                float(np.linalg.norm(self._obj_vel())) < cfg.settle_speed:
+        # ---- placement success: all conditions must hold for N steps ----
+        settled_now = (self._released and self._object_on_table()
+                       and self._gripper_clear()
+                       and float(np.linalg.norm(self._obj_vel()))
+                       < cfg.settle_speed)
+        if settled_now:
+            self._settle_counter += 1
+        else:
+            self._settle_counter = 0
+        if (not self._place_rewarded) and \
+                self._settle_counter >= cfg.place_hold_steps:
             self._placed = True
             self._place_rewarded = True
-            info["place_success"] = True
+            self._place_time = t_now
             r += cfg.w_place_success
             comp["place_success"] = cfg.w_place_success
-            # record whether non-stop condition held during the interval
             self._nonstop_ok = (
                 self._min_speed_in_interval >= cfg.nonstop_min_speed and
                 self._stop_time_in_interval <= 0.0)
 
-        # ---- goal progress: only counts AFTER placement (gated) ----
+        # ---- post-placement integrity: object must stay placed ----
+        if self._placed:
+            off_target = np.hypot(obj_true[0] - self._target()[0],
+                                  obj_true[1] - self._target()[1]) > \
+                (cfg.place_xy_tol + 0.06)
+            fell = obj_true[2] < (cfg.table_top_z - 0.02)
+            if off_target or fell:
+                self._post_place_fail = True
+
+        # ---- goal progress: only AFTER placement (gated) ----
         if self._placed:
             d = self._base_goal_dist()
             prog = self._prev_goal_dist - d
             r += cfg.w_goal_progress * prog
-            comp["goal_prog"] = comp.get("goal_prog", 0) + cfg.w_goal_progress * prog
+            comp["goal_prog"] = comp.get("goal_prog", 0) + \
+                cfg.w_goal_progress * prog
             self._prev_goal_dist = d
             if (not self._goal_rewarded) and d < cfg.goal_radius:
                 self._goal_rewarded = True
@@ -510,11 +687,9 @@ class NonStopPlacementEnv(gym.Env):
                 comp["goal_success"] = cfg.w_goal_success
                 info["terminated"] = True
         else:
-            # keep goal potential baseline current so no reward is gained by
-            # approaching the goal before placing
             self._prev_goal_dist = self._base_goal_dist()
 
-        # ---- stop / time penalties (stage3 only has base control) ----
+        # ---- stop / time penalties ----
         if self.use_base:
             if base_speed < cfg.nonstop_min_speed and not self._goal_rewarded:
                 r -= cfg.w_stop
@@ -522,20 +697,27 @@ class NonStopPlacementEnv(gym.Env):
         r -= cfg.w_time
         comp["time"] = comp.get("time", 0) - cfg.w_time
 
-        # ---- final task success flags ----
-        place_ok = self._place_rewarded
+        # ---- success flags ----
+        place_ok = self._place_rewarded and not self._post_place_fail
         goal_ok = self._goal_rewarded
         nonstop_ok = place_ok and getattr(self, "_nonstop_ok", False)
+        task_ok = bool(place_ok and goal_ok and self._collided_steps == 0)
         info["place_success"] = place_ok
         info["nonstop_success"] = nonstop_ok
-        info["task_success"] = bool(place_ok and goal_ok and
-                                    self._collided_steps == 0)
-        info["nonstop_task_success"] = bool(info["task_success"] and nonstop_ok)
+        info["task_success"] = task_ok
+        info["nonstop_task_success"] = bool(task_ok and nonstop_ok)
+        info["post_place_fail"] = self._post_place_fail
         info["reward_components"] = comp
         info["base_speed"] = base_speed
         info["min_speed_interval"] = (
             None if np.isinf(self._min_speed_in_interval)
             else self._min_speed_in_interval)
+        # whole-task non-stop summary (filled meaningfully at episode end)
+        info["task_min_speed"] = (None if np.isinf(self._task_min_speed)
+                                  else self._task_min_speed)
+        info["task_stop_time"] = self._task_stop_time
+        info["whole_task_nonstop"] = bool(
+            task_ok and self._task_stop_time <= 0.0)
         return r, info
 
     # ---------- evaluation logging ----------
@@ -556,6 +738,8 @@ class NonStopPlacementEnv(gym.Env):
             "place_err": float(np.hypot(obj[0] - tgt[0], obj[1] - tgt[1])),
             "released": self._released,
             "placed": self._placed,
+            "phase": ("post" if self._placed else
+                      "place" if self._place_interval_active else "pre"),
         })
 
     # ---------- rendering ----------

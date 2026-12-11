@@ -80,7 +80,7 @@ def train(args):
     model = PPO(
         "MlpPolicy", venv, device="cpu", seed=args.seed,
         n_steps=args.n_steps, batch_size=args.batch_size, n_epochs=args.n_epochs,
-        gamma=0.99, gae_lambda=0.95, clip_range=0.2, ent_coef=0.005,
+        gamma=0.99, gae_lambda=0.95, clip_range=0.2, ent_coef=args.ent_coef,
         learning_rate=3e-4,
         policy_kwargs=dict(net_arch=[128, 128]),
         verbose=1,
@@ -149,6 +149,7 @@ def build_parser():
     p.add_argument("--n_epochs", type=int, default=6)
     p.add_argument("--torch_threads", type=int, default=1)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--ent_coef", type=float, default=0.01)
     p.add_argument("--plots", action="store_true")
     return p
 

@@ -159,10 +159,10 @@
     <velocity name="a_wheel_left"  joint="wheel_left"  kv="30" ctrlrange="-30 30"/>
     <velocity name="a_wheel_right" joint="wheel_right" kv="30" ctrlrange="-30 30"/>
     <!-- Arm: position servos (joint-space); workspace control is layered in env -->
-    <position name="a_yaw"      joint="j_yaw"      kp="40" kv="6"  ctrlrange="-3.1416 3.1416"/>
-    <position name="a_shoulder" joint="j_shoulder" kp="80" kv="12" ctrlrange="-2.2 2.2"/>
-    <position name="a_elbow"    joint="j_elbow"    kp="60" kv="9"  ctrlrange="-2.6 2.6"/>
-    <position name="a_wrist"    joint="j_wrist"    kp="25" kv="4"  ctrlrange="-2.6 2.6"/>
+    <position name="a_yaw"      joint="j_yaw"      kp="120" kv="12" ctrlrange="-3.1416 3.1416"/>
+    <position name="a_shoulder" joint="j_shoulder" kp="200" kv="24" ctrlrange="-2.2 2.2"/>
+    <position name="a_elbow"    joint="j_elbow"    kp="150" kv="18" ctrlrange="-2.6 2.6"/>
+    <position name="a_wrist"    joint="j_wrist"    kp="60"  kv="8"  ctrlrange="-2.6 2.6"/>
     <!-- Gripper: one command drives both fingers symmetrically via tendon -->
     <position name="a_grip"     tendon="grip" kp="60" kv="3" ctrlrange="-0.045 0.01"/>
   </actuator>

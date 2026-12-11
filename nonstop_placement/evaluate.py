@@ -28,35 +28,48 @@ os.makedirs(OUT, exist_ok=True)
 # ----------------------------------------------------------------------------
 # Analytic IK helper (multi-iteration, used only by scripted references).
 # ----------------------------------------------------------------------------
-def solve_arm_ik(env, target_xyz, seed_q=None, iters=60):
+def solve_arm_ik(env, target_xyz, seed_q=None, iters=80):
     """Return arm joint targets that put the EE at target_xyz (world).
 
-    Operates on a scratch copy of qpos so it never disturbs the sim state.
-    This is an analytic reference aid (Stage 0), separate from any policy.
+    Tries several seeds and returns the best (lowest residual) solution, so the
+    reference does not get stuck in a bad local minimum. Operates on a scratch
+    copy of qpos so it never disturbs the sim state. Analytic reference aid
+    (Stage 0), separate from any learned policy.
     """
     m, d = env.model, env.data
     qsave = d.qpos.copy()
-    if seed_q is not None:
-        for j, v in zip(ARM_JOINTS, seed_q):
-            d.qpos[env.qadr[j]] = v
     dofs = [env.dadr[j] for j in ARM_JOINTS]
-    for _ in range(iters):
+    seeds = []
+    if seed_q is not None:
+        seeds.append(list(seed_q))
+    # a spread of side-reaching seeds (yaw toward +y table)
+    seeds += [[1.6, -0.6, 1.3, -0.6], [1.4, -0.3, 1.0, -0.6],
+              [1.8, -0.9, 1.6, -0.6], [1.2, -0.2, 0.8, -0.5]]
+    best_q, best_err = None, 1e9
+    for s in seeds:
+        for j, v in zip(ARM_JOINTS, s):
+            d.qpos[env.qadr[j]] = v
+        for _ in range(iters):
+            mujoco.mj_forward(m, d)
+            err = target_xyz - d.site_xpos[env.sid_ee]
+            if np.linalg.norm(err) < 8e-4:
+                break
+            Jp = np.zeros((3, m.nv))
+            mujoco.mj_jacSite(m, d, Jp, None, env.sid_ee)
+            J = Jp[:, dofs]
+            dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(3), err)
+            for k, j in enumerate(ARM_JOINTS):
+                lo, hi = m.jnt_range[env.jid[j]]
+                d.qpos[env.qadr[j]] = np.clip(
+                    d.qpos[env.qadr[j]] + 0.5 * dq[k], lo, hi)
         mujoco.mj_forward(m, d)
-        err = target_xyz - d.site_xpos[env.sid_ee]
-        if np.linalg.norm(err) < 1e-3:
-            break
-        Jp = np.zeros((3, m.nv))
-        mujoco.mj_jacSite(m, d, Jp, None, env.sid_ee)
-        J = Jp[:, dofs]
-        dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(3), err)
-        for k, j in enumerate(ARM_JOINTS):
-            lo, hi = m.jnt_range[env.jid[j]]
-            d.qpos[env.qadr[j]] = np.clip(d.qpos[env.qadr[j]] + 0.5 * dq[k],
-                                          lo, hi)
-    q = np.array([d.qpos[env.qadr[j]] for j in ARM_JOINTS])
+        e = float(np.linalg.norm(target_xyz - d.site_xpos[env.sid_ee]))
+        q = np.array([d.qpos[env.qadr[j]] for j in ARM_JOINTS])
+        if e < best_err:
+            best_err, best_q = e, q
     d.qpos[:] = qsave
     mujoco.mj_forward(m, d)
-    return q
+    return best_q
 
 
 # ----------------------------------------------------------------------------
@@ -180,17 +193,19 @@ class ScriptedController:
             a[base_i:base_i + 4] = dq
 
         if not env._placed and not env._released:
-            if stop_to_place and base_alongside and env._ee_target_dist() > 0.06:
+            # stop variant: once roughly alongside, halt and place from rest
+            if stop_to_place and abs(bx - self.tgt[0]) < 0.15:
                 set_base(0.0)
+                stopped = abs(env._base_vel()[0][0]) < 0.02
             else:
                 set_base(self.speed)
+                stopped = False
             if base_alongside:
-                # come down from well above the table, then onto target once
-                # horizontally aligned (xy), so links never sweep the edge.
                 ee_now = env._ee_pos()
                 xy_err = np.hypot(ee_now[0] - self.tgt[0],
                                   ee_now[1] - self.tgt[1])
-                if xy_err > 0.05:
+                align_tol = 0.025 if stop_to_place else 0.05
+                if xy_err > align_tol:
                     wp = np.array([self.tgt[0], self.tgt[1], self.rest_z + 0.14])
                 else:
                     wp = np.array([self.tgt[0], self.tgt[1], self.rest_z + 0.03])
@@ -198,9 +213,15 @@ class ScriptedController:
                                      seed_q=[1.5, -0.5, 1.2, -0.6])
                 drive_joints_to(q_des)
             a[-1] = -1.0
-            if (base_alongside and env._ee_target_dist() < 0.05 and
-                    obj[2] < (self.rest_z + 0.045)):
-                a[-1] = 1.0
+            if stop_to_place:
+                rel_xy = np.hypot(obj[0] - self.tgt[0], obj[1] - self.tgt[1])
+                if (stopped and rel_xy < 0.04 and
+                        obj[2] < (self.rest_z + 0.045)):
+                    a[-1] = 1.0
+            else:
+                if (base_alongside and env._ee_target_dist() < 0.05 and
+                        obj[2] < (self.rest_z + 0.045)):
+                    a[-1] = 1.0
         else:
             set_base(self.speed)
             if retract == "into_table":
@@ -251,14 +272,15 @@ def run_episode(env, policy, max_steps=None, record=False, cam="track"):
 def _episode_metrics(env, info, rew_tot, comp_tot):
     traj = env._traj
     cfg = env.cfg
-    # placement interval = indices where EE within interval radius and not yet
-    # released; defined once, consistent across all runs.
-    rel_idx = next((i for i, s in enumerate(traj) if s["released"]), None)
     obj_final = np.array(traj[-1]["obj"]) if traj else np.zeros(3)
     tgt = np.array(cfg.place_target)
     place_err_settled = float(np.hypot(obj_final[0] - tgt[0],
                                        obj_final[1] - tgt[1]))
     rel = env._release_info or {}
+    # phase-resolved base speeds (whole-task non-stop evidence)
+    def phase_min(p):
+        xs = env._speed_by_phase.get(p, [])
+        return float(np.min(xs)) if xs else None
     return {
         "reward": rew_tot,
         "reward_components": comp_tot,
@@ -266,14 +288,58 @@ def _episode_metrics(env, info, rew_tot, comp_tot):
         "nonstop_success": info.get("nonstop_success", False),
         "task_success": info.get("task_success", False),
         "nonstop_task_success": info.get("nonstop_task_success", False),
+        "whole_task_nonstop": info.get("whole_task_nonstop", False),
+        "post_place_fail": info.get("post_place_fail", False),
         "min_speed_interval": info.get("min_speed_interval"),
+        "task_min_speed": info.get("task_min_speed"),
+        "task_stop_time": info.get("task_stop_time"),
+        "min_speed_pre": phase_min("pre"),
+        "min_speed_place": phase_min("place"),
+        "min_speed_post": phase_min("post"),
         "place_err_at_release": float(rel.get("ee_target_dist", np.nan)),
         "place_err_settled": place_err_settled,
         "obj_speed_at_release": float(rel.get("obj_speed", np.nan)),
         "obj_final_z": float(obj_final[2]),
         "n_steps": len(traj),
         "task_time_s": len(traj) / cfg.control_hz,
+        "failure_reason": _classify_failure(env, info, traj),
+        # behavioural checkpoints for failure analysis (Section 4)
+        "approached_target": bool(min((s["place_err"] for s in traj),
+                                      default=9) < 0.25),
+        "reached_table_x": bool(max((s["base_xy"][0] for s in traj),
+                                    default=0) > 1.0),
+        "opened_gripper": bool(any(s["released"] for s in traj)),
+        "dropped": bool(obj_final[2] < cfg.table_top_z - 0.05 and
+                        np.linalg.norm(obj_final - np.array(traj[-1]["ee"]))
+                        > 0.08),
+        "base_stalled": bool(info.get("task_stop_time", 0) and
+                             info.get("task_stop_time", 0) > 1.0),
+        "timed_out": len(traj) >= env.max_steps,
     }
+
+
+def _classify_failure(env, info, traj):
+    """Single dominant failure reason for aggregation (Section 4)."""
+    if info.get("task_success"):
+        return "success" if info.get("nonstop_task_success") else \
+            "success_but_stopped"
+    cfg = env.cfg
+    obj_final = np.array(traj[-1]["obj"]) if traj else np.zeros(3)
+    if obj_final[2] < cfg.table_top_z - 0.05:
+        return "object_dropped"
+    if env._collided_steps > 0:
+        return "collision"
+    if not any(s["released"] for s in traj):
+        if min((s["place_err"] for s in traj), default=9) > 0.25:
+            if max((s["base_xy"][0] for s in traj), default=0) < 1.0:
+                return "never_reached_table"
+            return "reached_but_no_approach"
+        return "approached_but_no_release"
+    if not info.get("place_success"):
+        return "released_but_not_placed"
+    if not info.get("goal_reached", info.get("task_success")):
+        return "placed_but_no_goal"
+    return "other"
 
 
 # ----------------------------------------------------------------------------
@@ -365,14 +431,15 @@ def mode_benchmark(args):
         dt = time.perf_counter() - t0
         env_sps = STEPS * n / dt
 
-        # PPO learning throughput (short)
-        model = PPO("MlpPolicy", venv, device="cpu", n_steps=256,
-                    batch_size=256, n_epochs=4,
-                    policy_kwargs=dict(net_arch=[64, 64]), verbose=0)
+        # PPO learning throughput with the SAME config as training (Section 3)
+        model = PPO("MlpPolicy", venv, device="cpu",
+                    n_steps=args.n_steps, batch_size=args.batch_size,
+                    n_epochs=args.n_epochs,
+                    policy_kwargs=dict(net_arch=[128, 128]), verbose=0)
         t0 = time.perf_counter()
-        model.learn(total_timesteps=256 * n * 3)
+        model.learn(total_timesteps=args.n_steps * n * 3)
         dt2 = time.perf_counter() - t0
-        learn_sps = 256 * n * 3 / dt2
+        learn_sps = args.n_steps * n * 3 / dt2
         venv.close()
         results.append((n, env_sps, learn_sps))
         print(f"n_envs={n:>2}  env_steps/s={env_sps:>8.0f}  "
@@ -427,10 +494,26 @@ def _print_policy_summary(agg):
     print(f"  non-stop place rate    : {rate('nonstop_success'):.1f}%")
     print(f"  full task success rate : {rate('task_success'):.1f}%")
     print(f"  non-stop task success  : {rate('nonstop_task_success'):.1f}%")
+    print(f"  whole-task non-stop    : {rate('whole_task_nonstop'):.1f}%")
     print(f"  mean place err settled : {mean('place_err_settled'):.3f} m")
     print(f"  mean min speed interval: {mean('min_speed_interval'):.3f} m/s")
+    print(f"  mean task min speed    : {mean('task_min_speed'):.3f} m/s")
+    print(f"  mean task stop time    : {mean('task_stop_time'):.2f} s")
     print(f"  mean task time         : {mean('task_time_s'):.2f} s")
     print(f"  mean reward            : {mean('reward'):.2f}")
+    # behavioural checkpoints
+    print("  behaviour reached      : "
+          f"approach={rate('approached_target'):.0f}% "
+          f"table={rate('reached_table_x'):.0f}% "
+          f"opened={rate('opened_gripper'):.0f}% "
+          f"dropped={rate('dropped'):.0f}% "
+          f"timeout={rate('timed_out'):.0f}%")
+    # failure-reason breakdown
+    from collections import Counter
+    reasons = Counter(m["failure_reason"] for m in agg)
+    print("  outcome breakdown:")
+    for reason, c in reasons.most_common():
+        print(f"      {reason:<26}: {c} ({100.0*c/n:.0f}%)")
 
 
 # ----------------------------------------------------------------------------
@@ -494,6 +577,9 @@ def build_parser():
     p.add_argument("--episodes", type=int, default=20)
     p.add_argument("--nenvs", default="1,2,4,8")
     p.add_argument("--torch_threads", type=int, default=1)
+    p.add_argument("--n_steps", type=int, default=1024)
+    p.add_argument("--batch_size", type=int, default=512)
+    p.add_argument("--n_epochs", type=int, default=6)
     return p
 
 

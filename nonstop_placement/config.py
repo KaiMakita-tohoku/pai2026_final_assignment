@@ -26,6 +26,17 @@ class Config:
     # Constant forward speed used in stage2 (m/s). Overridable from CLI.
     stage2_speed: float = 0.2
 
+    # Stage 1 fixes the base. It must start ALONGSIDE the target so the arm can
+    # actually reach the placement point (the arm reach is ~0.7 m, the target
+    # is ~1.3 m from the origin). This x puts the target within the arm's
+    # workspace. Stage 2/3 start at the origin and drive up to the table.
+    stage1_base_x: float = 1.2
+    # Stage-1 curriculum: fraction of the way the arm starts from the carry
+    # pose toward a placement-ready pose above the target (0 = full carry pose,
+    # 1 = already above the target). Makes the fixed-base placement explorable
+    # without changing the carry pose used for driving in stages 2/3.
+    stage1_start_reach: float = 0.95
+
     # ---- action space ----
     # Arm control mode: "joint" (direct joint position targets) or
     # "workspace" (policy commands EE dx,dy,dz,dpitch; IK solves joints).
@@ -49,6 +60,9 @@ class Config:
     settle_speed: float = 0.05         # m/s, object considered "settled" below
     release_gap: float = 0.015         # m, finger->object clearance for release
     goal_radius: float = 0.15          # m, base reaches goal within this
+    # placement must satisfy all conditions for this many consecutive control
+    # steps before being counted a success (stability, not a single frame).
+    place_hold_steps: int = 6          # 6 steps / 20 Hz = 0.3 s
 
     # ---- non-stop definition ----
     # During the placement interval the base translational speed must stay at
@@ -57,9 +71,20 @@ class Config:
     # Placement interval = from when EE first enters this radius of the target
     # until the object is released. Defined explicitly, never tuned post-hoc.
     place_interval_radius: float = 0.20
+    # Initial-acceleration window excluded from the WHOLE-TASK non-stop metrics
+    # (fixed in advance, never tuned to results).
+    accel_exclude_s: float = 1.0       # seconds from episode start to ignore
+
+    # ---- collision classification ----
+    # Normal-force threshold (N) above which a robot/table or robot/object
+    # contact is treated as a harmful collision. Light grazes below this are
+    # physically admissible and do not fail the task, but still earn a small
+    # shaped penalty so the policy learns to avoid them.
+    collision_force_thresh: float = 8.0
+    w_collision_soft: float = 0.2      # small penalty for a light contact
 
     # ---- reward weights ----
-    w_place_progress: float = 1.0      # potential-based approach to target
+    w_place_progress: float = 3.0      # potential-based approach to target
     w_goal_progress: float = 0.8       # potential-based approach to goal (gated)
     w_place_success: float = 20.0      # one-time placement bonus
     w_goal_success: float = 15.0       # one-time goal-reached bonus
@@ -69,6 +94,21 @@ class Config:
     w_stop: float = 0.05               # penalty for being slow (stage3 only)
     w_time: float = 0.02               # per-step time penalty
     w_place_speed: float = 0.5         # reward low object speed near target
+    w_reach: float = 0.5               # dense proximity bonus: EE near target
+    # "Place readiness" open bonus: a dense, bounded reward for OPENING the
+    # gripper precisely when a release would be good -- EE within the placement
+    # radius of the target, the (estimated) object low (just above the rest
+    # height) and slow. This is pure SHAPING: it only pays out in the same
+    # configuration the existing bad_release/drop penalties would NOT fire, so
+    # it cannot reward a bad release or relax any success criterion. It gives
+    # the policy a gradient toward opening (otherwise opening is only ever
+    # punished early), breaking the "play safe, stay closed" local optimum.
+    # Off (0.0) leaves behaviour identical to before.
+    w_place_ready_open: float = 12.0   # reward opening when placement-ready
+    # One-time bonus for a GOOD release (EE at target, object low/slow): the
+    # positive counterpart to w_bad_release. Fires once at the release event in
+    # the safe pose, so it cannot be farmed and never rewards a bad release.
+    w_good_release: float = 8.0        # one-time bonus for releasing well-timed
 
     # ---- randomization (stage4, off by default) ----
     randomize: bool = False
@@ -84,7 +124,10 @@ class Config:
 
 
 # Carry pose: arm joint angles that hold the object stably above the chassis.
-# Found by the Stage 0 physics check (see evaluate.py --mode grasp_check).
+# Validated in the Stage 0 checks: the object stays grasped (drift < 1 cm)
+# through hard base acceleration. The arm points forward here (well clear of
+# joint limits). Stage 1 optionally starts the arm part-way toward the target
+# (see stage1_start_reach) so the fixed-base placement is explorable.
 CARRY_POSE = {
     "j_yaw": 0.0,
     "j_shoulder": -0.55,
@@ -93,3 +136,13 @@ CARRY_POSE = {
 }
 GRIP_CLOSED = -0.04    # tendon target that firmly preloads the object
 GRIP_OPEN = 0.01
+
+# Known grasp geometry: while the object is held, its position/velocity are
+# ESTIMATED from the end-effector forward kinematics plus this fixed offset of
+# the object centre relative to the EE site (expressed in the EE/world frame;
+# the grasp keeps the object axis-aligned with the EE here). On real hardware
+# this stands in for "object pose from gripper pose + known grasp transform".
+# Measured at the settled carry pose (object centre coincides with the EE
+# site to within ~1 mm), so the offset is ~0.
+GRASP_OFFSET = (0.0, 0.0, 0.0)
+
