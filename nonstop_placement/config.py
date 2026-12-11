@@ -125,8 +125,8 @@ class Config:
     w_drop: float = 12.0               # penalty for dropping the object
     w_stop: float = 0.05               # penalty for being slow (stage3 only)
     w_time: float = 0.02               # per-step time penalty
-    w_place_speed: float = 0.5         # reward low object speed near target
-    w_reach: float = 0.5               # dense proximity bonus: EE near target
+    w_place_speed: float = 0.15        # reward low object speed near target
+    w_reach: float = 0.15              # dense proximity bonus: EE near target
     # "Place readiness" open bonus: a dense, bounded reward for OPENING the
     # gripper precisely when a release would be good -- EE within the placement
     # radius of the target, the (estimated) object low (just above the rest
