@@ -154,6 +154,14 @@ def train(args):
     torch.set_num_threads(max(1, args.torch_threads))
     cfg = Config(stage=args.stage, arm_control=args.arm_control,
                  stage2_speed=args.speed, seed=args.seed)
+    if args.curr_start_reach >= 0:
+        cfg.curr_start_reach = args.curr_start_reach
+    if args.curr_jitter_reach > 0:
+        cfg.curr_jitter_reach = args.curr_jitter_reach
+    if args.curr_base_x >= 0:
+        cfg.curr_base_x = args.curr_base_x
+    if args.curr_jitter_base_x > 0:
+        cfg.curr_jitter_base_x = args.curr_jitter_base_x
     cfg_dict = cfg.__dict__.copy()
 
     fns = [make_env_fn(cfg_dict, args.seed + i) for i in range(args.nenvs)]
@@ -338,6 +346,11 @@ def build_parser():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--ent_coef", type=float, default=0.02)
     p.add_argument("--plots", action="store_true")
+    # single-run start overrides (for experiments; no new files)
+    p.add_argument("--curr_start_reach", type=float, default=-1.0)
+    p.add_argument("--curr_jitter_reach", type=float, default=0.0)
+    p.add_argument("--curr_base_x", type=float, default=-1.0)
+    p.add_argument("--curr_jitter_base_x", type=float, default=0.0)
     # curriculum controls
     p.add_argument("--curriculum", action="store_true",
                    help="run the stage's curriculum with auto promotion")
