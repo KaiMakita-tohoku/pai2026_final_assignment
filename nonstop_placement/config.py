@@ -137,6 +137,20 @@ class Config:
     # punished early), breaking the "play safe, stay closed" local optimum.
     # Off (0.0) leaves behaviour identical to before.
     w_place_ready_open: float = 12.0   # reward opening when placement-ready
+    # Action-level opening gradient. The open bonus above is gated on the
+    # ACHIEVED gripper width, so it pays nothing until the gripper is already
+    # opening -- it cannot pull a clamped-shut policy off the "stay closed"
+    # local optimum. This term rewards a positive COMMANDED open action while
+    # the EE is horizontally over the target and not high, so the policy gets a
+    # gradient to START opening as it descends. It is small and gated to the
+    # safe-release region, so it cannot farm or cause a bad release. Off (0.0)
+    # reproduces prior behaviour.
+    w_open_action: float = 4.0
+    # Descent gradient: reward lowering the held (estimated) object toward the
+    # table rest height once horizontally aligned over the target, so the arm
+    # does not hover above the table. Potential-based on the height gap so it
+    # cannot be farmed by bobbing. Off (0.0) reproduces prior behaviour.
+    w_descend: float = 2.0
     # One-time bonus for a GOOD release (EE at target, object low/slow): the
     # positive counterpart to w_bad_release. Fires once at the release event in
     # the safe pose, so it cannot be farmed and never rewards a bad release.

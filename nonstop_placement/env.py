@@ -375,6 +375,10 @@ class NonStopPlacementEnv(gym.Env):
         self._prev_place_dist = self._obj_est_target_dist()
         self._prev_goal_dist = self._base_goal_dist()
         self._release_info = None
+        self._last_grip_action = 0.0
+        self._prev_height_gap = max(
+            0.0, self._obj_est_pos()[2]
+            - (cfg.table_top_z + cfg.object_half_z))
         self._traj = []  # for evaluation logging
 
         return self._obs(), {}
@@ -504,6 +508,7 @@ class NonStopPlacementEnv(gym.Env):
             i += 4
 
         # gripper command (policy decides open/close timing)
+        self._last_grip_action = float(a[i])
         self._grip_target = np.clip(
             self._grip_target + float(a[i]) * cfg.grip_rate,
             GRIP_CLOSED, GRIP_OPEN)
@@ -657,6 +662,32 @@ class NonStopPlacementEnv(gym.Env):
                     r += pr
                     comp["place_ready_open"] = \
                         comp.get("place_ready_open", 0) + pr
+
+            # ---- descent + open-action gradients (break the "hover closed"
+            # local optimum: pull the object down to the rest height and give a
+            # gradient to START opening, both gated to the safe region over the
+            # target so they cannot farm or cause a bad release). ----
+            est = self._obj_est_pos()
+            xy_aligned = np.hypot(est[0] - self._target()[0],
+                                  est[1] - self._target()[1]) < 0.08
+            rest_z = cfg.table_top_z + cfg.object_half_z
+            if xy_aligned:
+                # potential-based descent toward rest height (no bobbing farm)
+                gap = max(0.0, est[2] - rest_z)
+                if cfg.w_descend > 0:
+                    dprog = self._prev_height_gap - gap
+                    r += cfg.w_descend * dprog
+                    comp["descend"] = comp.get("descend", 0) + \
+                        cfg.w_descend * dprog
+                self._prev_height_gap = gap
+                # action-level open gradient while aligned and not-high
+                if cfg.w_open_action > 0 and est[2] < (rest_z + 0.10):
+                    open_cmd = max(0.0, self._last_grip_action)
+                    oa = cfg.w_open_action * open_cmd / cfg.control_hz
+                    r += oa
+                    comp["open_action"] = comp.get("open_action", 0) + oa
+            else:
+                self._prev_height_gap = max(0.0, est[2] - rest_z)
 
         # ---- release detection + bad-release penalty ----
         grip_w = self._grip_width()
