@@ -289,9 +289,14 @@ def train(args):
               f"g_nonstop={ev['gentle_nonstop_rate']*100:5.1f}% "
               f"vxy={ev['mean_release_vxy']:.3f} vz={ev['mean_release_vz']:.3f} "
               f"slide={ev['mean_slide']:.3f} err={ev['mean_err']:.3f}")
-        # secondary quality score: higher is better (negative penalty sum)
-        q = -(_nan0(ev['mean_release_vxy']) + _nan0(ev['mean_release_vz'])
-              + _nan0(ev['mean_slide']))
+        # secondary quality score (used only to break metric ties / keep the
+        # least-bad checkpoint when the metric stays 0). Prefer models that
+        # actually PLACE, then low release velocity + slide. A NaN (no release)
+        # is treated as worst, so a non-releasing checkpoint never wins over a
+        # releasing one.
+        q = (ev["place_rate"]
+             - _nan0(ev['mean_release_vxy'], 9) - _nan0(ev['mean_release_vz'], 9)
+             - _nan0(ev['mean_slide'], 9))
         key = (ev[metric], q)
         if key > best_key:
             best_key = key
@@ -326,8 +331,8 @@ def train(args):
     return model_path
 
 
-def _nan0(x):
-    return 0.0 if (x is None or (isinstance(x, float) and np.isnan(x))) else x
+def _nan0(x, default=0.0):
+    return default if (x is None or (isinstance(x, float) and np.isnan(x))) else x
 
 
 def train_curriculum(args):

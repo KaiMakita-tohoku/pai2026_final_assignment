@@ -38,17 +38,20 @@ speed penalty (w_vel,vel_tol). w_release_tip = one-time cost for tipping/fast
 release (R1/R2). w_nonstop_bonus one-time (placed AND interval stayed >=0.08).
 Judging uses sim truth; shaped reward uses EE-FK estimate (documented).
 
-## Status (as of commit b5f864c)
-- Code review fixes DONE: obj world vel via mj_objectVelocity (cvel was wrong);
-  tilt-aware lowest-corner; _gripper_clear needs geometric clearance; post-
-  release finger push not exempt; event/slide tracking; curriculum uses
-  build_cfg so reward_mode/w_vel reach it; metric-driven promotion; real-step
-  budget; --exp_id; run_*.json saves resolved cfg. regress mode = 9/9 pass.
-- KEY FINDING: prior "non-stop placement" actually TIPPED the object over
-  (tilt 9->93deg before release). Old cvel velocity was a measurement artifact.
-- Stage2 result: place=nonstop=100% up to 0.20 m/s but gentle=0%. w_release_tip
-  drove release vel into gentle range (vxy~0.04,vz~0.03) yet object still
-  SLIDES ~0.07 m after contact -> gentle_placement=0%. Remaining barrier = slide.
+## Status (as of commit 95d656c)
+- Impl fixes DONE (regress 13/13): promotion gating default-on (--allow_skip to
+  override), strict rollout-aware budget, per-interval slide metrics, split
+  (deferred) gentle bonus, estimated tilt/gap for shaped release reward,
+  RSI capture/restore (exact replay, no past reward), gen_rsi mode.
+- CAUSE FOUND: object TILT at release is the remaining blocker (velocity & slide
+  are solved: A@65k had vxy0.098 vz0.066 slide0.002). A controlled descent
+  (slow or fast IK) keeps tilt<=10deg, so tipping is NOT inherent -> learnable;
+  the policy converges to a tipping descent. Warm-start from the tip basin
+  (tipfix) does not escape it.
+- A/B/C 100k (warm-started) all gentle_nonstop=0% (tilt). Best-model selection
+  bug fixed (non-releasing checkpoints no longer win the quality tiebreak).
+- NEXT: R2+RSI from RANDOM init (escape tip basin + upright RSI seeding), ~400k.
+  rsi_states.npz (130 states) generated. Budget used ~300k of 1M.
 
 ## Failed approaches (do NOT repeat)
 - Plain speed curriculum + reward-coef tuning: ~1M transitions, gentle_nonstop
