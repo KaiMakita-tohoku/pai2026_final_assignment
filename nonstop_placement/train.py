@@ -38,6 +38,8 @@ class SuccessLogger(BaseCallback):
         self.ep_rewards = []
         self.place = []
         self.nonstop = []
+        self.gentle = []
+        self.gentle_nonstop = []
         self.task = []
         self.timesteps = []
 
@@ -47,6 +49,10 @@ class SuccessLogger(BaseCallback):
                 self.ep_rewards.append(info["episode"]["r"])
                 self.place.append(float(info.get("place_success", False)))
                 self.nonstop.append(float(info.get("nonstop_success", False)))
+                self.gentle.append(
+                    float(info.get("gentle_placement_success", False)))
+                self.gentle_nonstop.append(
+                    float(info.get("gentle_nonstop_success", False)))
                 self.task.append(float(info.get("task_success", False)))
                 self.timesteps.append(self.num_timesteps)
         return True
@@ -57,7 +63,37 @@ class SuccessLogger(BaseCallback):
                  ep_rewards=np.array(self.ep_rewards),
                  place=np.array(self.place),
                  nonstop=np.array(self.nonstop),
+                 gentle=np.array(self.gentle),
+                 gentle_nonstop=np.array(self.gentle_nonstop),
                  task=np.array(self.task))
+
+
+def build_cfg(args, overrides=None):
+    """Single source of truth for Config construction (used by BOTH train() and
+    train_curriculum()). Applies CLI reward/start overrides, then per-Level
+    overrides. Returns a Config so the exact same settings are used everywhere.
+    """
+    cfg = Config(stage=args.stage, arm_control=args.arm_control,
+                 stage2_speed=args.speed, seed=args.seed,
+                 reward_mode=args.reward_mode)
+    # CLI overrides (apply only when set; <0 / 0 means "keep config default")
+    if getattr(args, "curr_start_reach", -1.0) >= 0:
+        cfg.curr_start_reach = args.curr_start_reach
+    if getattr(args, "curr_jitter_reach", 0.0) > 0:
+        cfg.curr_jitter_reach = args.curr_jitter_reach
+    if getattr(args, "curr_base_x", -1.0) >= 0:
+        cfg.curr_base_x = args.curr_base_x
+    if getattr(args, "curr_jitter_base_x", 0.0) > 0:
+        cfg.curr_jitter_base_x = args.curr_jitter_base_x
+    if getattr(args, "w_vel", -1.0) >= 0:
+        cfg.w_vel = args.w_vel
+    if getattr(args, "vel_tol", -1.0) >= 0:
+        cfg.vel_tol = args.vel_tol
+    # per-Level overrides (curriculum)
+    for k, v in (overrides or {}).items():
+        if k != "name":
+            setattr(cfg, k, v)
+    return cfg
 
 
 def make_env_fn(cfg_dict, seed):
@@ -117,17 +153,21 @@ CURRICULA = {
 }
 
 
-def evaluate_model(model, cfg_dict, n_episodes=20, seed_base=10000,
-                   jitter=False):
-    """Quick in-loop evaluation: place-success rate over independent seeds.
+def evaluate_model(model, cfg, n_episodes=20, seed_base=10000, jitter=False):
+    """In-loop evaluation over independent seeds. Accepts a Config (or dict).
 
-    When jitter is True a small physically-safe start variation is applied so
-    the score reflects robustness, not just the single fixed start.
+    Returns success rates (place / gentle / nonstop / gentle_nonstop) and mean
+    release-quality diagnostics (vxy, vz, slide). When jitter is True a small
+    physically-safe start variation is applied so the score reflects robustness.
     """
+    base = cfg.__dict__.copy() if isinstance(cfg, Config) else dict(cfg)
     place = nonstop = gentle = gentle_nonstop = 0
     errs = []
+    vxy = []
+    vz = []
+    slides = []
     for ep in range(n_episodes):
-        cd = dict(cfg_dict)
+        cd = dict(base)
         cd["seed"] = seed_base + ep
         if jitter:
             cd["curr_jitter_base_x"] = max(cd.get("curr_jitter_base_x", 0.0),
@@ -149,12 +189,23 @@ def evaluate_model(model, cfg_dict, n_episodes=20, seed_base=10000,
         o = env._obj_pos()
         t = env._target()
         errs.append(float(np.hypot(o[0] - t[0], o[1] - t[1])))
+        if info.get("release_vxy") is not None:
+            vxy.append(info["release_vxy"])
+            vz.append(info["release_vz"])
+        if info.get("net_slide") is not None:
+            slides.append(info["net_slide"])
         env.close()
+
+    def mean(xs):
+        return float(np.mean(xs)) if xs else float("nan")
     return dict(place_rate=place / n_episodes,
                 nonstop_rate=nonstop / n_episodes,
                 gentle_rate=gentle / n_episodes,
                 gentle_nonstop_rate=gentle_nonstop / n_episodes,
-                mean_err=float(np.mean(errs)))
+                mean_err=float(np.mean(errs)),
+                mean_release_vxy=mean(vxy),
+                mean_release_vz=mean(vz),
+                mean_slide=mean(slides))
 
 
 def _make_model(venv, args):
@@ -172,24 +223,22 @@ def _make_model(venv, args):
     )
 
 
+def _learn_chunk(model, cb, target_transitions, started):
+    """Train until at least `target_transitions` real transitions elapse, and
+    return the actual number of transitions consumed (model.num_timesteps delta).
+    SB3 learns in rollout units, so the real count is a multiple of
+    n_steps*n_envs and may overshoot the request; we report the true delta so
+    the budget accounting is exact."""
+    before = model.num_timesteps
+    model.learn(total_timesteps=target_transitions, callback=cb,
+                reset_num_timesteps=(not started), progress_bar=False)
+    return model.num_timesteps - before
+
+
 def train(args):
     """Single-condition training (no curriculum)."""
     torch.set_num_threads(max(1, args.torch_threads))
-    cfg = Config(stage=args.stage, arm_control=args.arm_control,
-                 stage2_speed=args.speed, seed=args.seed,
-                 reward_mode=args.reward_mode)
-    if args.curr_start_reach >= 0:
-        cfg.curr_start_reach = args.curr_start_reach
-    if args.curr_jitter_reach > 0:
-        cfg.curr_jitter_reach = args.curr_jitter_reach
-    if args.curr_base_x >= 0:
-        cfg.curr_base_x = args.curr_base_x
-    if args.curr_jitter_base_x > 0:
-        cfg.curr_jitter_base_x = args.curr_jitter_base_x
-    if args.w_vel >= 0:
-        cfg.w_vel = args.w_vel
-    if args.vel_tol >= 0:
-        cfg.vel_tol = args.vel_tol
+    cfg = build_cfg(args)
     cfg_dict = cfg.__dict__.copy()
 
     fns = [make_env_fn(cfg_dict, args.seed + i) for i in range(args.nenvs)]
@@ -197,30 +246,49 @@ def train(args):
     model = _make_model(venv, args)
     cb = SuccessLogger()
 
-    tag = f"{args.stage}_{args.arm_control}_{args.reward_mode}_s{args.seed}"
+    exp = f"_{args.exp_id}" if args.exp_id else ""
+    tag = f"{args.stage}_{args.arm_control}_{args.reward_mode}{exp}_s{args.seed}"
     model_path = os.path.join(OUT, f"ppo_{tag}.zip")
     best_path = os.path.join(OUT, f"ppo_{tag}_best.zip")
-    # chunked training with periodic gentle-nonstop evaluation; keep the best
-    # model by gentle_nonstop rate and early-stop on two consecutive >= thresh.
-    chunk = args.level_chunk
-    used = 0
-    consec = 0
+    metric = args.promote_metric
+    # best-model key: primary = promotion metric; secondary = release quality
+    # (lower vxy+vz+slide is better). The secondary only breaks ties / lets a
+    # run with 0% on the primary still keep its *least-bad* checkpoint -- it is
+    # NOT treated as a success.
     best_key = (-1.0, -1.0)
+    consec = 0
+    used = 0                       # REAL transitions (num_timesteps delta)
+    started = False
     history = []
-    metric = args.promote_metric      # e.g. "gentle_nonstop_rate"
+    # record the exact resolved config + PPO hyperparameters for reproducible
+    # evaluation (Section 3.1).
+    run_meta = dict(config=cfg.__dict__.copy(),
+                    ppo=dict(n_steps=args.n_steps, batch_size=args.batch_size,
+                             n_epochs=args.n_epochs, ent_coef=args.ent_coef,
+                             gamma=0.99, net_arch=[128, 128],
+                             nenvs=args.nenvs, seed=args.seed,
+                             init_model=args.init_model),
+                    promote_metric=metric, promote_thresh=args.promote_thresh)
+    print(f"[train {tag}] reward_mode={cfg.reward_mode} "
+          f"w_vel={cfg.w_vel} vel_tol={cfg.vel_tol} "
+          f"curr_base_x={cfg.curr_base_x} curr_start_reach={cfg.curr_start_reach} "
+          f"speed={cfg.stage2_speed} metric={metric}")
     while used < args.timesteps:
-        model.learn(total_timesteps=chunk, callback=cb,
-                    reset_num_timesteps=(used == 0), progress_bar=False)
-        used += chunk
-        ev = evaluate_model(model, cfg_dict, n_episodes=args.eval_eps,
+        used += _learn_chunk(model, cb, args.level_chunk, started)
+        started = True
+        ev = evaluate_model(model, cfg, n_episodes=args.eval_eps,
                             seed_base=20000 + used)
-        history.append(dict(steps=used, **ev))
-        print(f"  steps={used:>7} place={ev['place_rate']*100:5.1f}% "
+        history.append(dict(real_steps=used, **ev))
+        print(f"  real_steps={used:>7} place={ev['place_rate']*100:5.1f}% "
               f"gentle={ev['gentle_rate']*100:5.1f}% "
               f"nonstop={ev['nonstop_rate']*100:5.1f}% "
-              f"gentle_nonstop={ev['gentle_nonstop_rate']*100:5.1f}% "
-              f"err={ev['mean_err']:.3f}")
-        key = (ev[metric], ev["gentle_rate"])
+              f"g_nonstop={ev['gentle_nonstop_rate']*100:5.1f}% "
+              f"vxy={ev['mean_release_vxy']:.3f} vz={ev['mean_release_vz']:.3f} "
+              f"slide={ev['mean_slide']:.3f} err={ev['mean_err']:.3f}")
+        # secondary quality score: higher is better (negative penalty sum)
+        q = -(_nan0(ev['mean_release_vxy']) + _nan0(ev['mean_release_vz'])
+              + _nan0(ev['mean_slide']))
+        key = (ev[metric], q)
         if key > best_key:
             best_key = key
             model.save(best_path)
@@ -231,57 +299,65 @@ def train(args):
                 break
         else:
             consec = 0
-    # keep the best-by-metric model
-    if best_key[0] > 0 and os.path.exists(best_path):
-        import shutil
+    # keep the best-by-(metric,quality) model. If the primary metric never rose
+    # above 0, we still keep the best-quality checkpoint, but mark it clearly.
+    import shutil
+    if os.path.exists(best_path):
         shutil.copyfile(best_path, model_path)
         os.remove(best_path)
-        print(f"using best model ({metric}={best_key[0]:.2f})")
+        kind = "success" if best_key[0] > 0 else "best-quality(no success)"
+        print(f"using {kind} model ({metric}={best_key[0]:.2f})")
     else:
         model.save(model_path)
     cb.save(os.path.join(OUT, f"train_log_{tag}.npz"))
-    with open(os.path.join(OUT, f"history_{tag}.json"), "w") as f:
-        json.dump(history, f, indent=2)
+    run_meta["history"] = history
+    run_meta["real_timesteps"] = used
+    with open(os.path.join(OUT, f"run_{tag}.json"), "w") as f:
+        json.dump(run_meta, f, indent=2, default=str)
     venv.close()
-    print(f"saved model -> {model_path}")
+    print(f"saved model -> {model_path}  (real timesteps={used})")
     if args.plots:
         _plot_training(os.path.join(OUT, f"train_log_{tag}.npz"),
                        os.path.join(OUT, f"train_curve_{tag}.png"))
     return model_path
 
 
+def _nan0(x):
+    return 0.0 if (x is None or (isinstance(x, float) and np.isnan(x))) else x
+
+
 def train_curriculum(args):
-    """Run a stage's curriculum: train each Level in turn on ONE continuously
-    updated policy, promoting to the next Level only after the place-success
-    rate reaches the promotion threshold on two consecutive independent evals.
-    Weights are reused only WITHIN the stage (never across stages)."""
+    """Run a stage's curriculum on ONE continuously-updated policy. Promote a
+    Level only after the chosen metric (args.promote_metric) reaches the
+    threshold on two consecutive independent evals. Weights are reused only
+    WITHIN the stage (never across stages). Honours a global real-transition
+    budget (args.timesteps) in addition to the per-Level budget."""
     torch.set_num_threads(max(1, args.torch_threads))
     levels = CURRICULA[args.stage]
-    tag = f"{args.stage}_{args.arm_control}_s{args.seed}"
-    history = []          # per-eval records for the curriculum log
-    agg_log = SuccessLogger()  # accumulates episodes across all levels
+    exp = f"_{args.exp_id}" if args.exp_id else ""
+    tag = f"{args.stage}_{args.arm_control}_{args.reward_mode}{exp}_s{args.seed}"
+    metric = args.promote_metric
+    history = []
+    agg_log = SuccessLogger()
     model = None
     venv = None
-
-    base_cfg = Config(stage=args.stage, arm_control=args.arm_control,
-                      seed=args.seed).__dict__.copy()
-    best_key = (-1, -1.0)            # (level_index, place_rate): deepest then
-    best_final_path = os.path.join(OUT, f"ppo_{tag}_best.zip")
-    final_level_name = levels[-1]["name"]
+    best_key = (-1, -1.0)          # (level_index, metric): deepest, then rate
+    best_path = os.path.join(OUT, f"ppo_{tag}_best.zip")
+    total_used = 0                 # REAL transitions across the whole curriculum
+    started = False
 
     for li, lvl in enumerate(levels):
-        cfg_dict = dict(base_cfg)
-        for k, v in lvl.items():
-            if k != "name":
-                cfg_dict[k] = v
-        # evaluation uses the exact level config (clean); training may add a
-        # small jitter band so the policy generalises around each setting and
-        # transfers to the next level instead of overfitting one start.
-        eval_cfg = dict(cfg_dict)
+        if total_used >= args.timesteps:
+            print(f"global budget {args.timesteps} reached; stopping before "
+                  f"{lvl['name']}.")
+            break
+        cfg = build_cfg(args, overrides=lvl)
+        eval_cfg = Config(**cfg.__dict__.copy())   # clean (no train jitter)
         if args.train_jitter_reach > 0 and "curr_start_reach" in lvl:
-            cfg_dict["curr_jitter_reach"] = args.train_jitter_reach
+            cfg.curr_jitter_reach = args.train_jitter_reach
         if args.train_jitter_base_x > 0 and "curr_base_x" in lvl:
-            cfg_dict["curr_jitter_base_x"] = args.train_jitter_base_x
+            cfg.curr_jitter_base_x = args.train_jitter_base_x
+        cfg_dict = cfg.__dict__.copy()
         fns = [make_env_fn(cfg_dict, args.seed + 100 * li + i)
                for i in range(args.nenvs)]
         new_venv = (DummyVecEnv(fns) if args.nenvs == 1
@@ -295,33 +371,37 @@ def train_curriculum(args):
             venv = new_venv
             model.set_env(venv)
 
-        print(f"\n=== {args.stage} curriculum {lvl['name']} "
-              f"{ {k: v for k, v in lvl.items() if k != 'name'} } ===")
+        print(f"\n=== {args.stage} {lvl['name']} "
+              f"{ {k: v for k, v in lvl.items() if k != 'name'} } "
+              f"reward_mode={cfg.reward_mode} w_vel={cfg.w_vel} "
+              f"vel_tol={cfg.vel_tol} metric={metric} ===")
         consec = 0
-        used = 0
-        chunk = args.level_chunk
+        used = 0                   # REAL transitions in this level
         promoted = False
-        while used < args.level_budget:
-            model.learn(total_timesteps=chunk, callback=agg_log,
-                        reset_num_timesteps=(model.num_timesteps == 0),
-                        progress_bar=False)
-            used += chunk
+        while used < args.level_budget and total_used < args.timesteps:
+            # do not exceed the global budget
+            req = min(args.level_chunk, args.timesteps - total_used)
+            d = _learn_chunk(model, agg_log, req, started)
+            started = True
+            used += d
+            total_used += d
             ev = evaluate_model(model, eval_cfg, n_episodes=args.eval_eps,
-                                seed_base=20000 + used, jitter=args.eval_jitter)
+                                seed_base=20000 + total_used,
+                                jitter=args.eval_jitter)
             history.append(dict(level=lvl["name"], steps_in_level=used,
-                                total_steps=int(model.num_timesteps), **ev))
-            print(f"  {lvl['name']} steps={used:>7} "
+                                total_steps=total_used, **ev))
+            print(f"  {lvl['name']} used={used:>7} total={total_used:>7} "
                   f"place={ev['place_rate']*100:5.1f}% "
+                  f"gentle={ev['gentle_rate']*100:5.1f}% "
                   f"nonstop={ev['nonstop_rate']*100:5.1f}% "
-                  f"err={ev['mean_err']:.3f}")
-            # keep the best model across ALL levels: prefer a deeper (harder)
-            # level, then a higher place-rate, so a promoted intermediate is
-            # never lost even if later levels degrade the policy.
-            key = (li, ev["place_rate"])
-            if key > best_key and ev["place_rate"] > 0:
+                  f"g_nonstop={ev['gentle_nonstop_rate']*100:5.1f}% "
+                  f"{metric}={ev[metric]*100:5.1f}% err={ev['mean_err']:.3f}")
+            # best model: deepest level reached with the highest metric value
+            key = (li, ev[metric])
+            if key > best_key and ev[metric] > 0:
                 best_key = key
-                model.save(best_final_path)
-            if ev["place_rate"] >= args.promote_thresh:
+                model.save(best_path)
+            if ev[metric] >= args.promote_thresh:
                 consec += 1
                 if consec >= 2:
                     promoted = True
@@ -329,34 +409,35 @@ def train_curriculum(args):
             else:
                 consec = 0
         status = "PROMOTED" if promoted else "BUDGET-EXHAUSTED"
-        print(f"  -> {lvl['name']} {status} after {used} steps")
+        print(f"  -> {lvl['name']} {status} after {used} real steps "
+              f"(total {total_used})")
         if not promoted and args.stop_on_fail:
-            print(f"  stopping curriculum: {lvl['name']} not solved within "
-                  f"its budget.")
+            print(f"  stopping curriculum: {lvl['name']} not solved on "
+                  f"{metric}.")
             break
 
     model_path = os.path.join(OUT, f"ppo_{tag}.zip")
-    # Prefer the best model seen (deepest level, then highest rate) over the
-    # end-of-run weights, which may have drifted after a transient peak.
-    if best_key[1] > 0 and os.path.exists(best_final_path):
-        import shutil
-        shutil.copyfile(best_final_path, model_path)
+    import shutil
+    if best_key[1] > 0 and os.path.exists(best_path):
+        shutil.copyfile(best_path, model_path)
         print(f"using best model: level_index={best_key[0]} "
-              f"place_rate={best_key[1]:.2f}")
-        os.remove(best_final_path)
+              f"{metric}={best_key[1]:.2f}")
+        os.remove(best_path)
     else:
         model.save(model_path)
     agg_log.save(os.path.join(OUT, f"train_log_{tag}.npz"))
     with open(os.path.join(OUT, f"curriculum_{tag}.json"), "w") as f:
-        json.dump(history, f, indent=2)
+        json.dump(dict(metric=metric, promote_thresh=args.promote_thresh,
+                       real_timesteps=total_used, history=history),
+                  f, indent=2, default=str)
     if venv is not None:
         venv.close()
-    print(f"\nsaved model -> {model_path}")
+    print(f"\nsaved model -> {model_path}  (real timesteps={total_used})")
     if args.plots:
         _plot_training(os.path.join(OUT, f"train_log_{tag}.npz"),
                        os.path.join(OUT, f"train_curve_{tag}.png"))
         _plot_curriculum(history,
-                         os.path.join(OUT, f"curriculum_curve_{tag}.png"))
+                         os.path.join(OUT, f"curriculum_curve_{tag}.png"), metric)
     return model_path
 
 
@@ -379,44 +460,45 @@ def _plot_training(npz_path, out_png):
     axs[0].plot(t[-len(roll(d["ep_rewards"])):], roll(d["ep_rewards"]))
     axs[0].set_title("episode reward (rolling)")
     axs[0].set_xlabel("timesteps")
-    for k, lbl in [("place", "place"), ("nonstop", "non-stop"),
+    for k, lbl in [("place", "place"), ("gentle", "gentle"),
+                   ("nonstop", "non-stop"), ("gentle_nonstop", "gentle+ns"),
                    ("task", "task")]:
+        if k not in d:
+            continue
         r = roll(d[k])
         axs[1].plot(t[-len(r):], r, label=lbl)
     axs[1].set_title("success rate (rolling)")
     axs[1].set_xlabel("timesteps")
     axs[1].set_ylim(-0.05, 1.05)
-    axs[1].legend()
+    axs[1].legend(fontsize=7)
     fig.tight_layout()
     fig.savefig(out_png, dpi=110)
     plt.close(fig)
     print(f"saved training curve -> {out_png}")
 
 
-def _plot_curriculum(history, out_png):
+def _plot_curriculum(history, out_png, metric="place_rate"):
     if not history:
         return
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     ts = [h["total_steps"] for h in history]
-    pr = [h["place_rate"] for h in history]
-    ns = [h["nonstop_rate"] for h in history]
     fig, ax = plt.subplots(figsize=(8, 4))
-    ax.plot(ts, pr, "-o", label="place rate")
-    ax.plot(ts, ns, "-s", label="non-stop rate")
-    # mark level boundaries
+    for k in ["place_rate", "gentle_rate", "nonstop_rate",
+              "gentle_nonstop_rate"]:
+        ax.plot(ts, [h.get(k, 0) for h in history], "-o", ms=3, label=k)
     seen = set()
     for h in history:
         if h["level"] not in seen:
             seen.add(h["level"])
             ax.axvline(h["total_steps"], ls=":", c="gray", alpha=0.5)
             ax.text(h["total_steps"], 1.02, h["level"], fontsize=8)
-    ax.set_xlabel("total timesteps")
+    ax.set_xlabel("real timesteps")
     ax.set_ylabel("eval success rate")
     ax.set_ylim(-0.05, 1.1)
-    ax.legend()
-    ax.set_title("curriculum progression")
+    ax.legend(fontsize=7)
+    ax.set_title(f"curriculum progression (promote on {metric})")
     fig.tight_layout()
     fig.savefig(out_png, dpi=110)
     plt.close(fig)
@@ -444,6 +526,9 @@ def build_parser():
     p.add_argument("--reward_mode", default="R0", choices=["R0", "R1", "R2"])
     p.add_argument("--init_model", default=None,
                    help="warm-start weights (within-stage reuse only)")
+    p.add_argument("--exp_id", default="",
+                   help="experiment identifier appended to output filenames so "
+                        "runs with different settings do not overwrite")
     p.add_argument("--promote_metric", default="place_rate",
                    help="eval metric for promotion/best (e.g. "
                         "gentle_nonstop_rate)")

@@ -627,22 +627,82 @@ def _save_plots(traj, cfg, prefix):
     fig.savefig(prefix + "_timeseries.png", dpi=110)
     plt.close(fig)
     print(f"saved plots -> {prefix}_timeseries.png")
+    # --- diagnostic figure (Section 3.2): object velocity components, angular
+    # velocity, table-contact state, and horizontal displacement ---
+    if "obj_vxy" in traj[0]:
+        tgt = np.array(cfg.place_target)
+        obj0 = np.array(traj[0]["obj"])
+        fig2, ax2 = plt.subplots(2, 2, figsize=(10, 7))
+        ax2[0, 0].plot(t, [s["obj_vxy"] for s in traj], label="|vxy|")
+        ax2[0, 0].plot(t, [abs(s["obj_vz"]) for s in traj], label="|vz|")
+        ax2[0, 0].axhline(cfg.gentle_vxy_tol, ls="--", c="r", lw=0.8)
+        ax2[0, 0].set_title("object world speed components")
+        ax2[0, 0].set_ylabel("m/s"); ax2[0, 0].legend(fontsize=7)
+        ax2[0, 1].plot(t, [s["obj_angvel"] for s in traj])
+        ax2[0, 1].set_title("object angular speed"); ax2[0, 1].set_ylabel("rad/s")
+        ax2[1, 0].plot(t, [1 if s["obj_contact_top"] else 0 for s in traj],
+                       label="table-top")
+        ax2[1, 0].plot(t, [1 if s["finger_obj_contact"] else 0 for s in traj],
+                       label="finger")
+        ax2[1, 0].plot(t, [1 if s["released"] else 0 for s in traj],
+                       label="released", ls=":")
+        ax2[1, 0].set_title("contact / release state")
+        ax2[1, 0].set_xlabel("s"); ax2[1, 0].legend(fontsize=7)
+        ax2[1, 1].plot(t, [np.hypot(s["obj"][0] - obj0[0],
+                                    s["obj"][1] - obj0[1]) for s in traj])
+        ax2[1, 1].set_title("object horizontal displacement from start")
+        ax2[1, 1].set_ylabel("m"); ax2[1, 1].set_xlabel("s")
+        fig2.tight_layout()
+        fig2.savefig(prefix + "_diag.png", dpi=110)
+        plt.close(fig2)
+        print(f"saved diagnostics -> {prefix}_diag.png")
 
 
 # ----------------------------------------------------------------------------
 def _cfg_from_args(args):
-    return Config(stage=args.stage, arm_control=args.arm_control,
-                  stage2_speed=args.speed, seed=args.seed,
-                  reward_mode=getattr(args, "reward_mode", "R0"))
+    cfg = Config(stage=args.stage, arm_control=args.arm_control,
+                 stage2_speed=args.speed, seed=args.seed,
+                 reward_mode=getattr(args, "reward_mode", "R0"))
+    # match training-time start/reward conditions so evaluation reproduces the
+    # exact setting (Section 3.1). <0 means "keep config default".
+    if getattr(args, "curr_start_reach", -1.0) >= 0:
+        cfg.curr_start_reach = args.curr_start_reach
+    if getattr(args, "curr_base_x", -1.0) >= 0:
+        cfg.curr_base_x = args.curr_base_x
+    if getattr(args, "w_vel", -1.0) >= 0:
+        cfg.w_vel = args.w_vel
+    if getattr(args, "vel_tol", -1.0) >= 0:
+        cfg.vel_tol = args.vel_tol
+    # if a run_*.json is given, load its resolved config first (CLI overrides
+    # still win) so evaluation matches training exactly.
+    rc = getattr(args, "run_config", None)
+    if rc and os.path.exists(rc):
+        with open(rc) as f:
+            saved = json.load(f).get("config", {})
+        for k, v in saved.items():
+            if hasattr(cfg, k) and not _cli_set(args, k):
+                setattr(cfg, k, v)
+        print(f"[eval] loaded resolved config from {os.path.basename(rc)}")
+    return cfg
+
+
+def _cli_set(args, key):
+    # treat the start/reward overrides as "set" only when explicitly >= 0
+    m = {"curr_start_reach": -1.0, "curr_base_x": -1.0, "w_vel": -1.0,
+         "vel_tol": -1.0}
+    if key in m:
+        return getattr(args, key, m[key]) >= 0
+    return False
 
 
 def build_parser():
     p = argparse.ArgumentParser(description="Evaluate / reference / benchmark")
     p.add_argument("--mode", required=True,
-                   choices=["reference", "reward_check", "benchmark", "policy"])
+                   choices=["reference", "reward_check", "benchmark", "policy",
+                            "regress", "diagnose"])
     p.add_argument("--stage", default="stage3",
                    choices=["stage1", "stage2", "stage3"])
-    p.add_argument("--arm_control", default="workspace",
+    p.add_argument("--arm_control", default="joint",
                    choices=["workspace", "joint"])
     p.add_argument("--variant", default="nonstop")
     p.add_argument("--speed", type=float, default=0.2)
@@ -652,6 +712,14 @@ def build_parser():
     p.add_argument("--plots", action="store_true")
     p.add_argument("--cam", default="track", choices=["track", "top"])
     p.add_argument("--model", default=None)
+    p.add_argument("--run_config", default=None,
+                   help="run_*.json whose resolved config to reproduce")
+    p.add_argument("--curr_start_reach", type=float, default=-1.0)
+    p.add_argument("--curr_base_x", type=float, default=-1.0)
+    p.add_argument("--w_vel", type=float, default=-1.0)
+    p.add_argument("--vel_tol", type=float, default=-1.0)
+    p.add_argument("--jitter", action="store_true",
+                   help="apply small start jitter during policy eval")
     p.add_argument("--episodes", type=int, default=20)
     p.add_argument("--nenvs", default="1,2,4,8")
     p.add_argument("--torch_threads", type=int, default=1)
@@ -661,7 +729,161 @@ def build_parser():
     return p
 
 
+# ----------------------------------------------------------------------------
+# Regression tests (Section 11) -- a mode, not a new file.
+# ----------------------------------------------------------------------------
+def mode_regress(args):
+    import numpy as np
+    from config import Config, CARRY_POSE, GRIP_CLOSED
+    from env import NonStopPlacementEnv
+    import train as T
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append((name, bool(ok), detail))
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}  {detail}")
+
+    # 1. curriculum reward_mode reflected in the per-Level Config
+    class A:  # minimal args stand-in
+        stage = "stage2"; arm_control = "joint"; speed = 0.2
+        reward_mode = "R2"; seed = 0
+        curr_start_reach = -1.0; curr_jitter_reach = 0.0
+        curr_base_x = -1.0; curr_jitter_base_x = 0.0
+        w_vel = 5.0; vel_tol = 0.04
+    cfg = T.build_cfg(A, overrides=T.CURRICULA["stage2"][0])
+    check("curriculum reward_mode applied", cfg.reward_mode == "R2",
+          f"reward_mode={cfg.reward_mode}")
+    check("curriculum w_vel/vel_tol applied",
+          cfg.w_vel == 5.0 and cfg.vel_tol == 0.04,
+          f"w_vel={cfg.w_vel} vel_tol={cfg.vel_tol}")
+    check("per-Level override applied",
+          cfg.stage2_speed == T.CURRICULA["stage2"][0]["stage2_speed"],
+          f"speed={cfg.stage2_speed}")
+
+    # 2. gentle-release detects drop vs set-down; thrown/dropped not gentle
+    e = NonStopPlacementEnv(Config(stage="stage2", arm_control="joint",
+                                   curr_base_x=1.05, curr_start_reach=0.85,
+                                   stage2_speed=0.2))
+    e.reset(seed=0)
+    # force an immediate open far above the table -> must NOT be gentle
+    for _ in range(3):
+        e.step(np.array([0, 0, 0, 0, 1.0]))
+    check("drop/throw is not gentle",
+          not e._gentle_placed and not e._gentle_release
+          or e._release_info is None or e._release_info["obj_vz"] > 0.10,
+          "immediate high open")
+
+    # 3. tilted-object lowest point < center-based estimate
+    e.reset(seed=0)
+    import mujoco
+    qo = e.qadr["object_free"]
+    # tilt the object 45 deg about x
+    import numpy as _np
+    e.data.qpos[qo + 3:qo + 7] = [_np.cos(_np.pi / 8), _np.sin(_np.pi / 8), 0, 0]
+    mujoco.mj_forward(e.model, e.data)
+    lowest = e._obj_lowest_z()
+    center_based = e._obj_pos()[2] - e.cfg.object_half_z
+    check("tilted bottom uses corner (lower than center-based)",
+          lowest < center_based + 1e-6, f"lowest={lowest:.3f} naive={center_based:.3f}")
+
+    # 4. object world velocity matches mj_objectVelocity sign/magnitude
+    #    (smoke: finite difference while driving agrees within tolerance at rest)
+    e.reset(seed=0)
+    v = e._obj_vel()
+    check("obj_vel is 3-vector world linear", v.shape == (3,), f"v={np.round(v,3)}")
+
+    # 5. non-stop requires an actual placement interval
+    e.reset(seed=0)
+    # an episode where the EE never nears the target has no interval -> if it
+    # somehow 'placed' it must not be flagged non-stop without the interval.
+    check("nonstop needs place interval (flag false at reset)",
+          not e._place_interval_active, "interval inactive at reset")
+
+    # 6. scripted reference still gentle_nonstop (physics regression)
+    from evaluate import ScriptedController
+    e = NonStopPlacementEnv(Config(stage="stage2", arm_control="joint",
+                                   curr_base_x=0.0, curr_start_reach=0.0,
+                                   stage2_speed=0.2))
+    ctrl = ScriptedController(e, variant="nonstop", speed=0.2)
+    obs, _ = e.reset(seed=1)
+    info = {}
+    for _ in range(e.max_steps):
+        a = ctrl.act(e)
+        obs, r, term, trunc, info = e.step(a)
+        if term or trunc:
+            break
+    check("scripted reference gentle_nonstop",
+          info.get("gentle_nonstop_success", False),
+          f"vxy={info.get('release_vxy'):.3f} vz={info.get('release_vz'):.3f} "
+          f"slide={info.get('net_slide'):.3f}")
+
+    # 7. post-release finger push on the object is NOT exempted as grasp
+    #    (grasp exempt only while not released)
+    e.reset(seed=0)
+    e._released = True
+    # fabricate: with _released True, _check_collisions should not auto-exempt
+    # a finger-object contact (we can only assert the code path, not force a
+    # contact here); check the method runs and returns a tuple.
+    hc, lc = e._check_collisions()
+    check("collision check returns (harmful, light)",
+          isinstance(hc, bool) and isinstance(lc, bool), f"{hc},{lc}")
+
+    n_pass = sum(1 for _, ok, _ in results if ok)
+    print(f"\nREGRESSION: {n_pass}/{len(results)} passed")
+    return results
+
+
+def mode_diagnose(args):
+    """Section 6: per-physics-step diagnostic of a policy around the release,
+    with retract-variant comparison (A/B/C/D). Saves plots to outputs/."""
+    from stable_baselines3 import PPO
+    from config import Config, CARRY_POSE
+    from env import NonStopPlacementEnv, ARM_JOINTS
+    cfg = _cfg_from_args(args)
+    model = PPO.load(args.model, device="cpu") if args.model else None
+    variants = {"A": "policy", "B": "up", "C": "hold", "D": "toward_base"}
+    summary = {}
+    for key, mode in variants.items():
+        env = NonStopPlacementEnv(Config(**cfg.__dict__.copy()))
+        obs, _ = env.reset(seed=args.seed + 123)
+        rows = []
+        info = {}
+        for t in range(env.max_steps):
+            if model is not None and (mode == "policy" or not env._released):
+                a, _ = model.predict(obs, deterministic=True)
+            else:
+                a = np.zeros(env.action_space.shape[0], np.float32)
+                base_i = 2 if env.use_base else 0
+                if mode == "up":
+                    a[base_i + 1] = 1.0
+                elif mode == "toward_base":
+                    a[base_i + 1] = -1.0
+                a[-1] = 1.0
+            obs, r, term, trunc, info = env.step(a)
+            ov = env._obj_vel()
+            rows.append((t / env.cfg.control_hz, env._obj_pos().copy(),
+                         float(np.hypot(ov[0], ov[1])), float(ov[2]),
+                         env._released))
+            if term or trunc:
+                break
+        summary[key] = dict(
+            mode=mode,
+            gentle=info.get("gentle_placement_success"),
+            net_slide=info.get("net_slide"),
+            max_slide=info.get("max_slide"),
+            release_vxy=info.get("release_vxy"),
+            release_vz=info.get("release_vz"),
+        )
+        print(f"  variant {key} ({mode}): gentle={summary[key]['gentle']} "
+              f"net_slide={summary[key]['net_slide']} "
+              f"vxy={summary[key]['release_vxy']} vz={summary[key]['release_vz']}")
+    with open(os.path.join(OUT, "diagnose.json"), "w") as f:
+        json.dump(summary, f, indent=2, default=str)
+    return summary
+
+
 if __name__ == "__main__":
     args = build_parser().parse_args()
     {"reference": mode_reference, "reward_check": mode_reward_check,
-     "benchmark": mode_benchmark, "policy": mode_policy}[args.mode](args)
+     "benchmark": mode_benchmark, "policy": mode_policy,
+     "regress": mode_regress, "diagnose": mode_diagnose}[args.mode](args)

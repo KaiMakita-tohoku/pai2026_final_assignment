@@ -145,8 +145,39 @@ class NonStopPlacementEnv(gym.Env):
     def _obj_pos(self):          # ground truth, judging/eval only
         return self.data.xpos[self.bid_obj].copy()
 
-    def _obj_vel(self):          # ground truth, judging/eval only
-        return self.data.cvel[self.bid_obj][3:6].copy()
+    def _obj_vel(self):          # ground truth world LINEAR velocity (eval only)
+        # mj_objectVelocity returns the 6D spatial velocity of the body frame
+        # in the WORLD frame (flg_local=0) as [angular(3), linear(3)]. cvel is
+        # in a com-based frame and is not the world object-centre velocity, so
+        # we use mj_objectVelocity for a correct world-frame linear velocity.
+        v6 = np.zeros(6)
+        mujoco.mj_objectVelocity(self.model, self.data,
+                                 mujoco.mjtObj.mjOBJ_BODY, self.bid_obj,
+                                 v6, 0)
+        return v6[3:6].copy()
+
+    def _obj_angvel(self):       # ground truth world ANGULAR velocity (eval)
+        v6 = np.zeros(6)
+        mujoco.mj_objectVelocity(self.model, self.data,
+                                 mujoco.mjtObj.mjOBJ_BODY, self.bid_obj,
+                                 v6, 0)
+        return v6[0:3].copy()
+
+    def _obj_lowest_z(self):
+        """True height of the object's lowest corner, accounting for its
+        orientation (a cuboid). Used for the bottom-gap / penetration checks so
+        a tilted object is evaluated correctly (Section 4.2)."""
+        R = self.data.xmat[self.bid_obj].reshape(3, 3)
+        c = self.data.xpos[self.bid_obj]
+        hx, hy, hz = self.model.geom_size[self.gid_obj]
+        # 8 corners in body frame -> world z; take the minimum
+        lowest = np.inf
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                for sz in (-1, 1):
+                    corner = c + R @ np.array([sx * hx, sy * hy, sz * hz])
+                    lowest = min(lowest, corner[2])
+        return float(lowest)
 
     def _obj_est_pos(self):
         """Estimated object centre while grasped: EE FK + known grasp offset.
@@ -369,12 +400,25 @@ class NonStopPlacementEnv(gym.Env):
         self._post_place_fail = False
         self._gentle_release = False
         self._gentle_placed = False
-        self._contact_xy = None
+        self._released_latched = False
         self._place_time = None
         self._nonstop_ok = False
         self._task_min_speed = np.inf
         self._task_stop_time = 0.0
         self._speed_by_phase = {"pre": [], "place": [], "post": []}
+        # event timeline + slide tracking (Sections 4.3-4.6)
+        self._open_cmd_t = None
+        self._contact_gone_t = None
+        self._first_contact_t = None
+        self._first_contact_xy = None
+        self._first_leg_contact_t = None
+        self._detach_t = None
+        self._settle_t = None
+        self._settle_xy = None
+        self._regrip_count_frames = 0
+        self._max_disp = 0.0
+        self._path_len = 0.0
+        self._prev_xy = None
         self._prev_place_dist = self._obj_est_target_dist()
         self._prev_goal_dist = self._base_goal_dist()
         self._release_info = None
@@ -439,8 +483,12 @@ class NonStopPlacementEnv(gym.Env):
                 continue
             other = (s - r)
             other = other.pop() if other else None
+            # finger-object contact is the GRASP: allowed only while the object
+            # is still held. After release, a finger touching the object is a
+            # push on the placed object and is NOT exempt (Section 4.4). It is
+            # classified by force like any other contact below.
             if (g1 in self.finger_geoms or g2 in self.finger_geoms) and \
-               (other == self.gid_obj):
+               (other == self.gid_obj) and (not self._released):
                 continue
             if other == self.gid_floor:
                 continue
@@ -468,14 +516,120 @@ class NonStopPlacementEnv(gym.Env):
                 supported = True
         return on_top and xy and supported
 
-    def _gripper_clear(self):
-        """True if object fully separated from both fingers."""
+    def _finger_object_contact(self):
+        """True if either finger geom is currently contacting the object."""
         for c in range(self.data.ncon):
             s = {self.data.contact[c].geom1, self.data.contact[c].geom2}
             if self.gid_obj in s and (s & self.finger_geoms):
-                return False
-        # also require some physical gap
-        return True
+                return True
+        return False
+
+    def _finger_object_clearance(self):
+        """Signed geometric gap (m) between the nearest finger inner face and
+        the object, using current finger joint positions and object y-offset.
+        Positive = a real gap (detached); ~0 or negative = touching/gripping.
+        Fingers are symmetric slides along +/-y; the object half-width is in y.
+        """
+        fl = self.data.qpos[self.qadr["finger_left"]]
+        fr = self.data.qpos[self.qadr["finger_right"]]
+        # finger inner-face y in the palm frame: open pos +0.045, half-width
+        # 0.006 -> inner face at (0.045 + joint) - 0.006 on the + side.
+        inner_left = (0.045 + fl) - 0.006
+        inner_right = (0.045 + fr) - 0.006    # mirror joint (axis -y)
+        obj_half_w = float(self.model.geom_size[self.gid_obj][1])
+        # object centre relative to the palm y is ~0; gap on each side:
+        gap_l = inner_left - obj_half_w
+        gap_r = inner_right - obj_half_w
+        return float(min(gap_l, gap_r))
+
+    def _gripper_clear(self):
+        """True if the object is fully separated from both fingers: no current
+        finger-object contact AND a positive geometric clearance (so a single
+        contactless physics step with the fingers still around the object is
+        not mistaken for detachment)."""
+        if self._finger_object_contact():
+            return False
+        return self._finger_object_clearance() > self.cfg.release_gap
+
+    def _object_on_table_contact(self):
+        """True if the object currently contacts the TABLE TOP (not a leg)."""
+        for c in range(self.data.ncon):
+            g1, g2 = self.data.contact[c].geom1, self.data.contact[c].geom2
+            s = {g1, g2}
+            if self.gid_obj in s and (self.gid_table_top in s):
+                return True
+        return False
+
+    def _object_table_contact_any(self):
+        """Object touching any table geom (top or legs), with which geom."""
+        on_top = on_leg = False
+        for c in range(self.data.ncon):
+            s = {self.data.contact[c].geom1, self.data.contact[c].geom2}
+            if self.gid_obj in s:
+                if self.gid_table_top in s:
+                    on_top = True
+                elif s & self.table_geoms:
+                    on_leg = True
+        return on_top, on_leg
+
+    def _arm_object_push(self):
+        """After release, detect an ARM-body (non-finger) or finger push on the
+        placed object: returns (contact, total_normal_force). Fingers count
+        here too (a finger pushing a released object is a push, not a grasp)."""
+        force = 0.0
+        touched = False
+        armset = self.robot_geoms
+        for c in range(self.data.ncon):
+            g1, g2 = self.data.contact[c].geom1, self.data.contact[c].geom2
+            s = {g1, g2}
+            if self.gid_obj in s and (s & armset):
+                touched = True
+                f = np.zeros(6)
+                mujoco.mj_contactForce(self.model, self.data, c, f)
+                force += abs(float(f[0]))
+        return touched, force
+
+    def _update_tracking(self):
+        """Per-control-step bookkeeping for release events and slide metrics
+        (Sections 4.3-4.6). Updates only compact statistics; no full per-step
+        log is stored here (that is done only in diagnostic mode)."""
+        t = self._step / self.cfg.control_hz
+        obj_xy = self._obj_pos()[:2].copy()
+        on_top, on_leg = self._object_table_contact_any()
+
+        # first table-TOP contact (may be before release)
+        if on_top and self._first_contact_t is None:
+            self._first_contact_t = t
+            self._first_contact_xy = obj_xy.copy()
+        if on_leg and self._first_leg_contact_t is None:
+            self._first_leg_contact_t = t
+
+        # gripper-open command event (first positive open action)
+        if self._open_cmd_t is None and self._last_grip_action > 0.1:
+            self._open_cmd_t = t
+        # first contact-gone event (fingers no longer touching object)
+        if self._contact_gone_t is None and self._released_latched is False \
+                and not self._finger_object_contact() and self._open_cmd_t is not None:
+            self._contact_gone_t = t
+        # full detachment event = _released latched in the reward step
+        # (recorded there); re-contact after detachment:
+        if self._released and self._finger_object_contact():
+            self._regrip_count_frames += 1
+
+        # slide accumulators, measured from first table-top contact
+        if self._first_contact_xy is not None:
+            d = float(np.linalg.norm(obj_xy - self._first_contact_xy))
+            self._max_disp = max(self._max_disp, d)
+            if self._prev_xy is not None:
+                self._path_len += float(np.linalg.norm(obj_xy - self._prev_xy))
+        self._prev_xy = obj_xy
+
+        # settle detection (object slow and on the table) for net-slide window
+        obj_v = float(np.linalg.norm(self._obj_vel()))
+        if (self._settle_t is None and on_top and obj_v < self.cfg.settle_speed
+                and self._released):
+            self._settle_t = t
+            self._settle_xy = obj_xy.copy()
 
     # ---------- step ----------
     def step(self, action):
@@ -527,6 +681,7 @@ class NonStopPlacementEnv(gym.Env):
             light_contact = light_contact or l
 
         self._step += 1
+        self._update_tracking()
         obs = self._obs()
         reward, info = self._reward(collided, light_contact)
         self._log_step(info)
@@ -712,10 +867,14 @@ class NonStopPlacementEnv(gym.Env):
         opening = grip_w > -0.005
         if (not self._released) and opening and self._gripper_clear():
             self._released = True
+            self._released_latched = True
+            self._detach_t = t_now               # full-detachment event
             ov = self._obj_vel()                 # truth: judging/eval only
             R = self.data.xmat[self.bid_obj].reshape(3, 3)
             tilt_deg = float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1))))
-            bottom_gap = (obj_true[2] - cfg.object_half_z) - cfg.table_top_z
+            # true lowest-corner height (accounts for tilt); gap>0 above table,
+            # gap<0 is penetration.
+            bottom_gap = self._obj_lowest_z() - cfg.table_top_z
             self._release_info = {
                 "obj_pos": obj_true.copy(),
                 "ee_target_dist": ee_tgt_d,
@@ -749,15 +908,13 @@ class NonStopPlacementEnv(gym.Env):
                 comp["good_release"] = cfg.w_good_release
 
         # ---- placement success: all conditions must hold for N steps ----
-        # track the object's first table-contact position, for slide measurement
-        if self._released and self._contact_xy is None:
-            for c in range(self.data.ncon):
-                s = {self.data.contact[c].geom1, self.data.contact[c].geom2}
-                if self.gid_obj in s and (s & self.table_geoms):
-                    self._contact_xy = obj_true[:2].copy()
-                    break
-        slide = (float(np.linalg.norm(obj_true[:2] - self._contact_xy))
-                 if self._contact_xy is not None else 0.0)
+        # net slide = object horizontal displacement since the FIRST table-top
+        # contact (which _update_tracking records, even before release).
+        if self._first_contact_xy is not None:
+            net_slide = float(np.linalg.norm(
+                self._obj_pos()[:2] - self._first_contact_xy))
+        else:
+            net_slide = 0.0
 
         settled_now = (self._released and self._object_on_table()
                        and self._gripper_clear()
@@ -774,12 +931,13 @@ class NonStopPlacementEnv(gym.Env):
             self._place_time = t_now
             self._nonstop_ok = (
                 self._min_speed_in_interval >= cfg.nonstop_min_speed and
-                self._stop_time_in_interval <= 0.0)
+                self._stop_time_in_interval <= 0.0 and
+                self._place_interval_active)
             # GENTLE placement = gentle release AND the object did not slide far
-            # after touching the table.
+            # from its first table-top contact.
             self._gentle_placed = bool(
                 getattr(self, "_gentle_release", False) and
-                slide <= cfg.gentle_slide_tol)
+                net_slide <= cfg.gentle_slide_tol)
             if cfg.reward_mode == "R0":
                 # legacy: full placement bonus regardless of release quality,
                 # plus the non-stop bonus if the interval was non-stop.
@@ -803,14 +961,28 @@ class NonStopPlacementEnv(gym.Env):
                     r += cfg.w_place_partial
                     comp["place_partial"] = cfg.w_place_partial
 
-        # ---- post-placement integrity: object must stay placed ----
+        # ---- post-placement integrity: object must STAY gently placed ----
         if self._placed:
             off_target = np.hypot(obj_true[0] - self._target()[0],
                                   obj_true[1] - self._target()[1]) > \
                 (cfg.place_xy_tol + 0.06)
-            fell = obj_true[2] < (cfg.table_top_z - 0.02)
+            fell = self._obj_lowest_z() < (cfg.table_top_z - 0.02)
+            R = self.data.xmat[self.bid_obj].reshape(3, 3)
+            toppled = np.degrees(np.arccos(np.clip(R[2, 2], -1, 1))) > 45.0
+            # net slide since settling (post-placement quality degradation)
+            if self._settle_xy is not None:
+                post_slide = float(np.linalg.norm(
+                    self._obj_pos()[:2] - self._settle_xy))
+            else:
+                post_slide = 0.0
             if off_target or fell:
                 self._post_place_fail = True
+            # a later large slide / topple revokes the GENTLE flag (but the
+            # one-time reward already paid is not clawed back; the success flag
+            # reported at episode end reflects the final state).
+            if (post_slide > cfg.gentle_slide_tol or toppled or
+                    off_target or fell):
+                self._gentle_placed = False
 
         # ---- goal progress: only AFTER placement (gated) ----
         if self._placed:
@@ -872,6 +1044,28 @@ class NonStopPlacementEnv(gym.Env):
         info["release_vz"] = ri.get("obj_vz")
         info["release_bottom_gap"] = ri.get("bottom_gap")
         info["release_tilt_deg"] = ri.get("tilt_deg")
+        # event timeline + slide diagnostics (Sections 4.3-4.5, 3.2)
+        info["t_open_cmd"] = self._open_cmd_t
+        info["t_contact_gone"] = self._contact_gone_t
+        info["t_first_table_contact"] = self._first_contact_t
+        info["t_detach"] = self._detach_t
+        info["t_settle"] = self._settle_t
+        info["regrip_frames"] = self._regrip_count_frames
+        info["max_slide"] = (self._max_disp
+                             if self._first_contact_xy is not None else None)
+        info["path_slide"] = (self._path_len
+                             if self._first_contact_xy is not None else None)
+        if self._first_contact_xy is not None:
+            info["net_slide"] = float(np.linalg.norm(
+                self._obj_pos()[:2] - self._first_contact_xy))
+        else:
+            info["net_slide"] = None
+        if self._settle_xy is not None:
+            info["post_settle_slide"] = float(np.linalg.norm(
+                self._obj_pos()[:2] - self._settle_xy))
+        else:
+            info["post_settle_slide"] = None
+        info["obj_angvel"] = float(np.linalg.norm(self._obj_angvel()))
         return r, info
 
     # ---------- evaluation logging ----------
@@ -880,15 +1074,24 @@ class NonStopPlacementEnv(gym.Env):
         lin, _ = self._base_vel()
         obj = self._obj_pos()
         tgt = self._target()
+        ov = self._obj_vel()
+        on_top, on_leg = self._object_table_contact_any()
         self._traj.append({
             "t": self._step / self.cfg.control_hz,
             "base_xy": (bx, by),
             "base_speed": float(np.hypot(lin[0], lin[1])),
+            "base_vx": float(lin[0]),            # forward component (no reverse)
             "ee": self._ee_pos().tolist(),
             "ee_speed": float(np.linalg.norm(self._ee_vel())),
             "grip_w": float(self._grip_width()),
             "obj": obj.tolist(),
-            "obj_speed": float(np.linalg.norm(self._obj_vel())),
+            "obj_speed": float(np.linalg.norm(ov)),
+            "obj_vxy": float(np.hypot(ov[0], ov[1])),
+            "obj_vz": float(ov[2]),
+            "obj_angvel": float(np.linalg.norm(self._obj_angvel())),
+            "obj_contact_top": bool(on_top),
+            "obj_contact_leg": bool(on_leg),
+            "finger_obj_contact": bool(self._finger_object_contact()),
             "place_err": float(np.hypot(obj[0] - tgt[0], obj[1] - tgt[1])),
             "released": self._released,
             "placed": self._placed,
