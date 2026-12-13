@@ -38,20 +38,24 @@ speed penalty (w_vel,vel_tol). w_release_tip = one-time cost for tipping/fast
 release (R1/R2). w_nonstop_bonus one-time (placed AND interval stayed >=0.08).
 Judging uses sim truth; shaped reward uses EE-FK estimate (documented).
 
-## Status (as of commit 95d656c)
-- Impl fixes DONE (regress 13/13): promotion gating default-on (--allow_skip to
-  override), strict rollout-aware budget, per-interval slide metrics, split
-  (deferred) gentle bonus, estimated tilt/gap for shaped release reward,
-  RSI capture/restore (exact replay, no past reward), gen_rsi mode.
-- CAUSE FOUND: object TILT at release is the remaining blocker (velocity & slide
-  are solved: A@65k had vxy0.098 vz0.066 slide0.002). A controlled descent
-  (slow or fast IK) keeps tilt<=10deg, so tipping is NOT inherent -> learnable;
-  the policy converges to a tipping descent. Warm-start from the tip basin
-  (tipfix) does not escape it.
-- A/B/C 100k (warm-started) all gentle_nonstop=0% (tilt). Best-model selection
-  bug fixed (non-releasing checkpoints no longer win the quality tiebreak).
-- NEXT: R2+RSI from RANDOM init (escape tip basin + upright RSI seeding), ~400k.
-  rsi_states.npz (130 states) generated. Budget used ~300k of 1M.
+## Status (as of commit HEAD this round)
+- Impl fixes DONE (regress 13/13): promotion gating default-on (--allow_skip),
+  strict rollout-aware budget, per-interval slide metrics, split/deferred gentle
+  bonus, estimated tilt/gap for shaped reward, RSI (exact restore, no past
+  reward), gen_rsi mode, best-model tiebreak fix, dense upright shaping.
+- CAUSE: object TILT at release is the persistent blocker. Velocity & slide are
+  solvable; a controlled IK descent keeps tilt<=10deg (so learnable), BUT PPO
+  consistently converges to a TIPPING placement (object ends flat, tilt=90) that
+  still lands in xy-tolerance. Holds across R1/R2, RSI on/off, warm/fresh init,
+  and with dense upright shaping. Fresh-init (D) could not even bootstrap place.
+- Budget this round ~972k of 1M (A/B/C 300k, D 410k, E 262k). Gentle_nonstop
+  still 0/30. Best models place+nonstop=100% but tip the object.
+- NEXT (needs new approach, not more coef tuning): the tip-and-slide solution is
+  a reward loophole -> require UPRIGHT+still as a hard gate on ANY placement
+  credit (not just gentle), or add object-upright to success-interval tracking
+  so tipping can't earn place_partial; consider a brief physics change (higher
+  grasp preload / finger length) only if reward cannot separate it. Ask user
+  before more long runs (budget reached).
 
 ## Failed approaches (do NOT repeat)
 - Plain speed curriculum + reward-coef tuning: ~1M transitions, gentle_nonstop

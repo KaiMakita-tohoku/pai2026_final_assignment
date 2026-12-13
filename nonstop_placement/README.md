@@ -164,9 +164,18 @@ per-component breakdown; also writes `outputs/reward_check.json`. Use
 ```
 
 `regress` runs the implementation checks (reward-mode propagation, gentle vs
-drop, tilted bottom height, world velocity, promotion gating, scripted-reference
-physics, collision typing). `diagnose` compares retract variants (A policy / B
-up / C hold / D toward-base) around the release for slide-cause analysis.
+drop, tilted bottom height, world velocity, promotion gating, strict budget,
+RSI restore + no-reward-leak, scripted-reference physics, collision typing).
+`diagnose` compares retract variants around the release for slide-cause analysis.
+
+### RSI (Reference State Initialization)
+
+```powershell
+# generate the reference-state pool (once) -> outputs/rsi_states.npz
+..\.venv\Scripts\python.exe evaluate.py --mode gen_rsi --rsi_seeds 10 --rsi_max 300
+# train with RSI seeding (rsi_prob in (0,1]); final eval must use rsi_prob=0
+..\.venv\Scripts\python.exe train.py --stage stage2 --arm_control joint --reward_mode R2 --rsi_prob 0.4 --init_model outputs/ppo_stage2_joint_R1_tipfix_s0.zip --curr_base_x 1.05 --curr_start_reach 0.85 --speed 0.2 --nenvs 8 --torch_threads 1 --timesteps 250000 --promote_metric gentle_nonstop_rate --exp_id E_upright
+```
 
 ### CPU benchmark (Section 10)
 
@@ -394,20 +403,51 @@ learned by PPO; the remaining failing condition is post-contact slide.**
    the best model across Levels so a transient peak is not lost to later drift.
 
 ## Known issues / next steps
+## RSI round (latest): tilt is the blocker
 
-- **Gentle non-stop placement is not yet learned by PPO.** With the corrected
-  judging, the policy can be driven to a gentle *release velocity* (vxy ~0.04,
-  vz ~0.03 via the `w_release_tip` cost) while placing accurately and non-stop,
-  but the object then **slides ~0.07 m** after contacting the table, so
-  `gentle_placement` (which requires net slide <= 0.02 m) stays 0%. The gap is
-  no longer release speed but post-contact slide: the policy approaches/opens a
-  touch too fast or too early for the object to settle in place. Most promising
-  next steps (not yet run; budget reached): (a) make the one-time placement
-  bonus require the object to *stay* within tolerance for the full hold with no
-  slide, paid with a short delay; (b) a brief lower-speed base curriculum so
-  the controlled set-down is discovered, then anneal to 0.2 m/s; (c) Reference
-  State Initialization (Section 9) from the scripted set-down states to seed the
-  retract-and-settle behaviour.
+This round added Reference State Initialization and more implementation fixes
+(all gated by `--mode regress`, now **13/13**). Key outcomes:
+
+- **Implementation**: curriculum promotion gates by default (an unsolved Level
+  stops the run; `--allow_skip` to override); strict rollout-aware budget (never
+  exceeds the per-level/global cap); per-interval slide metrics
+  (contact->open->detach->settle->end); the gentle bonus is **split** -- part at
+  settle, the rest deferred until the object stays gently placed; shaped-reward
+  tilt/gap now come from the EE pose + known grasp geometry (estimate), with
+  object truth confined to the success judge; a best-model tiebreak bug (a
+  non-releasing checkpoint could win) was fixed; a dense **upright** shaping term
+  was added.
+- **RSI** (`env.capture_state`/`_restore_state`, `evaluate.py --mode gen_rsi`):
+  snapshots the scripted reference's pre-contact / pre-release physical states
+  (MuJoCo full state + env internals) and restores them to seed episodes. Verified
+  exact (replay object-position error ~1e-11 m) and granting **no** past success
+  reward. Used only to initialise; never as an action source.
+- **Comparison A/B/C/D/E** (~0.97 M real transitions total, the ~1 M cap):
+  A (R2,no RSI), B (R1,RSI), C (R2,RSI), E (R2,RSI,warm,+upright) all reach
+  place=100% and nonstop=100% at 0.2 m/s and push release velocity/slide into
+  the gentle range at times, but **gentle_nonstop stays 0%**. D (R2,RSI from
+  random init) could not even bootstrap placement in 400k.
+- **Root cause (measured)**: the final models release with the object **tilted
+  ~90 deg (lying on its side)** -- `tilt` (and the resulting slide) is the sole
+  failing gentle sub-condition; vxy/vz/gap are satisfied. A controlled IK descent
+  keeps tilt <= 10 deg, so an upright placement is physically possible, but PPO
+  consistently converges to a **tip-the-object-and-slide-it-flat** placement that
+  still lands inside the xy tolerance -- a reward loophole that even dense upright
+  shaping did not close.
+
+## Known issues / next steps
+
+- **Gentle non-stop placement is still not learned by PPO; the blocker is the
+  object tipping over at release (tilt ~90 deg), not release speed or slide.**
+  The tip-and-slide-flat strategy satisfies `placement_success` (xy in tolerance)
+  and earns `place_partial`, so it is a reward loophole. The next step is a
+  structural reward change (not more coefficient tuning): make *any* placement
+  credit require the object to be **upright and settled** (add an upright gate to
+  the placement/interval judging so a tipped object earns nothing), and only if
+  the reward still cannot separate it, revisit the grasp (higher finger preload /
+  longer fingers) so a tilted set-down is physically disfavoured. Budget (~1 M)
+  is reached; this needs a go-ahead before more long runs.
+
 - The object is physically able to be set down gently (the scripted reference
   does it at 0.2 m/s; the Jacobian shows the arm can cancel the base velocity),
   so the remaining gap is exploration / credit assignment, not actuation.
