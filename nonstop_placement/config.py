@@ -175,6 +175,10 @@ class Config:
     # gripper while the object is still moving or tilting is net-negative. This
     # targets the observed "open early -> object tumbles" failure directly.
     w_release_tip: float = 6.0
+    # Dense "keep the object upright" shaping near the target before release
+    # (R1/R2). Targets the identified tilted-release failure. Estimated tilt
+    # from EE pose; gated near target so it cannot be farmed by hovering.
+    w_upright: float = 1.0
 
     # ---- reward mode (R0/R1/R2), switchable without code duplication ----
     #   R0: current reward (place_success + nonstop_bonus regardless of how the

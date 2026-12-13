@@ -31,6 +31,11 @@ from config import Config, CARRY_POSE, GRIP_CLOSED, GRIP_OPEN, GRASP_OFFSET
 ARM_JOINTS = ["j_yaw", "j_shoulder", "j_elbow", "j_wrist"]
 
 
+def q_tol(x, tol):
+    """Smooth quality in [0,1]: 1 at/below tolerance, 0 at/above twice it."""
+    return float(np.clip(1.0 - max(0.0, x - tol) / tol, 0.0, 1.0))
+
+
 class NonStopPlacementEnv(gym.Env):
     metadata = {"render_modes": ["rgb_array"], "render_fps": 20}
 
@@ -935,6 +940,19 @@ class NonStopPlacementEnv(gym.Env):
                     comp["open_action"] = comp.get("open_action", 0) + oa
             else:
                 self._prev_height_gap = max(0.0, est[2] - rest_z)
+
+        # ---- upright shaping: keep the held object level during the approach
+        # and descent (the identified failure is a TILTED release). Dense,
+        # gated to near the target and before release, using the ESTIMATED tilt
+        # from the EE pose (known grasp geometry) -- not object truth. Bounded
+        # and smooth; it rewards being upright, so it cannot be farmed by
+        # hovering (time penalty dominates a static hover). ----
+        if cfg.w_upright > 0 and not self._placed and not self._released:
+            if ee_tgt_d < cfg.vel_radius:
+                est_tilt, _ = self._obj_est_tilt_gap()
+                up = cfg.w_upright * q_tol(est_tilt, cfg.gentle_tilt_tol_deg)
+                r += up / cfg.control_hz
+                comp["upright"] = comp.get("upright", 0) + up / cfg.control_hz
 
         # ---- R2: near-target world horizontal-speed penalty (estimate only) --
         # Discourage carrying the object fast through the release point so the
