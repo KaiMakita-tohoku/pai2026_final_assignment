@@ -89,11 +89,24 @@ CURRICULA = {
         dict(name="L8", curr_start_reach=0.15),
         dict(name="L9", curr_start_reach=0.00),
     ],
+    # stage2: the base auto-drives at a constant speed; learn arm+gripper to
+    # place while passing. Stage 2 isolates placement-WHILE-MOVING, so the arm
+    # may start near the placement-ready pose (a valid Stage-2 simplification);
+    # we primarily anneal ONE moving-difficulty knob per step -- first the
+    # SPEED, then the base START (how far the base travels / how briefly it is
+    # alongside the target). The final level is the target condition: origin
+    # start, 0.20 m/s. (reach kept moderate so the skill under test is the
+    # moving descent+release, not a long static reach.)
     "stage2": [
-        dict(name="L1", curr_base_x=1.00, curr_start_reach=0.90, stage2_speed=0.05),
-        dict(name="L2", curr_base_x=0.80, curr_start_reach=0.90, stage2_speed=0.10),
-        dict(name="L3", curr_base_x=0.50, curr_start_reach=0.50, stage2_speed=0.15),
-        dict(name="L4", curr_base_x=0.00, curr_start_reach=0.00, stage2_speed=0.20),
+        dict(name="L1", curr_base_x=1.05, curr_start_reach=0.85, stage2_speed=0.05),
+        dict(name="L2", curr_base_x=1.05, curr_start_reach=0.85, stage2_speed=0.10),
+        dict(name="L3", curr_base_x=1.05, curr_start_reach=0.85, stage2_speed=0.15),
+        dict(name="L4", curr_base_x=1.05, curr_start_reach=0.85, stage2_speed=0.20),
+        dict(name="L5", curr_base_x=0.80, curr_start_reach=0.70, stage2_speed=0.20),
+        dict(name="L6", curr_base_x=0.55, curr_start_reach=0.55, stage2_speed=0.20),
+        dict(name="L7", curr_base_x=0.30, curr_start_reach=0.35, stage2_speed=0.20),
+        dict(name="L8", curr_base_x=0.10, curr_start_reach=0.15, stage2_speed=0.20),
+        dict(name="L9", curr_base_x=0.00, curr_start_reach=0.00, stage2_speed=0.20),
     ],
     "stage3": [
         dict(name="L1", curr_base_x=0.90, curr_start_reach=0.80),
@@ -199,7 +212,7 @@ def train_curriculum(args):
 
     base_cfg = Config(stage=args.stage, arm_control=args.arm_control,
                       seed=args.seed).__dict__.copy()
-    best_final_rate = -1.0            # best eval place-rate seen on the FINAL
+    best_key = (-1, -1.0)            # (level_index, place_rate): deepest then
     best_final_path = os.path.join(OUT, f"ppo_{tag}_best.zip")
     final_level_name = levels[-1]["name"]
 
@@ -248,11 +261,12 @@ def train_curriculum(args):
                   f"place={ev['place_rate']*100:5.1f}% "
                   f"nonstop={ev['nonstop_rate']*100:5.1f}% "
                   f"err={ev['mean_err']:.3f}")
-            # keep the best model evaluated on the FINAL (target) condition, so
-            # a transient peak is not lost to later catastrophic forgetting.
-            if lvl["name"] == final_level_name and \
-                    ev["place_rate"] > best_final_rate:
-                best_final_rate = ev["place_rate"]
+            # keep the best model across ALL levels: prefer a deeper (harder)
+            # level, then a higher place-rate, so a promoted intermediate is
+            # never lost even if later levels degrade the policy.
+            key = (li, ev["place_rate"])
+            if key > best_key and ev["place_rate"] > 0:
+                best_key = key
                 model.save(best_final_path)
             if ev["place_rate"] >= args.promote_thresh:
                 consec += 1
@@ -269,13 +283,13 @@ def train_curriculum(args):
             break
 
     model_path = os.path.join(OUT, f"ppo_{tag}.zip")
-    # Prefer the best model seen on the FINAL condition over the end-of-run
-    # weights (which may have drifted after a transient peak). Only if the
-    # final level was reached and scored above zero.
-    if best_final_rate > 0 and os.path.exists(best_final_path):
+    # Prefer the best model seen (deepest level, then highest rate) over the
+    # end-of-run weights, which may have drifted after a transient peak.
+    if best_key[1] > 0 and os.path.exists(best_final_path):
         import shutil
         shutil.copyfile(best_final_path, model_path)
-        print(f"using best-on-final model (place_rate={best_final_rate:.2f})")
+        print(f"using best model: level_index={best_key[0]} "
+              f"place_rate={best_key[1]:.2f}")
         os.remove(best_final_path)
     else:
         model.save(model_path)
