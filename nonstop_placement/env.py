@@ -367,6 +367,9 @@ class NonStopPlacementEnv(gym.Env):
         self._stop_time_in_interval = 0.0
         self._settle_counter = 0
         self._post_place_fail = False
+        self._gentle_release = False
+        self._gentle_placed = False
+        self._contact_xy = None
         self._place_time = None
         self._nonstop_ok = False
         self._task_min_speed = np.inf
@@ -689,18 +692,50 @@ class NonStopPlacementEnv(gym.Env):
             else:
                 self._prev_height_gap = max(0.0, est[2] - rest_z)
 
-        # ---- release detection + bad-release penalty ----
+        # ---- R2: near-target world horizontal-speed penalty (estimate only) --
+        # Discourage carrying the object fast through the release point so the
+        # policy learns to cancel the base velocity with the arm. Active only
+        # near the target, before release, while the object is held. Uses the
+        # ESTIMATED object world velocity (EE Jacobian), never truth. Horizontal
+        # only, so it does not fight a controlled descent; it does not reward
+        # hovering (a pure penalty, bounded below by 0 via the max()).
+        if cfg.reward_mode == "R2" and not self._placed and not self._released:
+            if ee_tgt_d < cfg.vel_radius:
+                vxy = float(np.linalg.norm(self._obj_est_vel()[:2]))
+                excess = max(0.0, vxy - cfg.vel_tol)
+                pen = cfg.w_vel * excess * excess
+                r -= pen / cfg.control_hz
+                comp["vel_pen"] = comp.get("vel_pen", 0) - pen / cfg.control_hz
+
+        # ---- release detection + release-quality classification ----
         grip_w = self._grip_width()
         opening = grip_w > -0.005
         if (not self._released) and opening and self._gripper_clear():
             self._released = True
+            ov = self._obj_vel()                 # truth: judging/eval only
+            R = self.data.xmat[self.bid_obj].reshape(3, 3)
+            tilt_deg = float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1))))
+            bottom_gap = (obj_true[2] - cfg.object_half_z) - cfg.table_top_z
             self._release_info = {
                 "obj_pos": obj_true.copy(),
                 "ee_target_dist": ee_tgt_d,
-                "obj_speed": float(np.linalg.norm(self._obj_vel())),
+                "obj_speed": float(np.linalg.norm(ov)),
+                "obj_vxy": float(np.hypot(ov[0], ov[1])),
+                "obj_vz": float(abs(ov[2])),
                 "obj_height": obj_true[2],
+                "bottom_gap": float(bottom_gap),
+                "tilt_deg": tilt_deg,
+                "t": t_now,
             }
-            # bad release judged from the estimate available at release time:
+            # GENTLE release = low world horizontal AND vertical speed, object
+            # close to the table, upright. Judged from truth (an evaluation
+            # signal). This is what separates a set-down from a drop/throw.
+            self._gentle_release = (
+                self._release_info["obj_vxy"] <= cfg.gentle_vxy_tol and
+                self._release_info["obj_vz"] <= cfg.gentle_vz_tol and
+                bottom_gap <= cfg.gentle_bottom_gap_tol and
+                tilt_deg <= cfg.gentle_tilt_tol_deg)
+            # bad release judged from the ESTIMATE available at release time:
             # EE far from target / too high / object (EE) moving fast.
             far = ee_tgt_d > cfg.place_interval_radius
             high = self._ee_pos()[2] > (cfg.table_top_z + cfg.object_half_z +
@@ -710,16 +745,20 @@ class NonStopPlacementEnv(gym.Env):
                 r -= cfg.w_bad_release
                 comp["bad_release"] = -cfg.w_bad_release
             else:
-                # one-time GOOD-release bonus: the positive counterpart to the
-                # bad_release penalty. Fires once, at a release in the safe
-                # pose (not far / high / fast), so it cannot be farmed and
-                # cannot reward a bad release. This gives the policy a clear,
-                # immediate payoff for actually opening when placement-ready,
-                # instead of experiencing opening only as risk.
                 r += cfg.w_good_release
                 comp["good_release"] = cfg.w_good_release
 
         # ---- placement success: all conditions must hold for N steps ----
+        # track the object's first table-contact position, for slide measurement
+        if self._released and self._contact_xy is None:
+            for c in range(self.data.ncon):
+                s = {self.data.contact[c].geom1, self.data.contact[c].geom2}
+                if self.gid_obj in s and (s & self.table_geoms):
+                    self._contact_xy = obj_true[:2].copy()
+                    break
+        slide = (float(np.linalg.norm(obj_true[:2] - self._contact_xy))
+                 if self._contact_xy is not None else 0.0)
+
         settled_now = (self._released and self._object_on_table()
                        and self._gripper_clear()
                        and float(np.linalg.norm(self._obj_vel()))
@@ -733,17 +772,36 @@ class NonStopPlacementEnv(gym.Env):
             self._placed = True
             self._place_rewarded = True
             self._place_time = t_now
-            r += cfg.w_place_success
-            comp["place_success"] = cfg.w_place_success
             self._nonstop_ok = (
                 self._min_speed_in_interval >= cfg.nonstop_min_speed and
                 self._stop_time_in_interval <= 0.0)
-            # one-time bonus for a non-stop placement (placed AND never slowed
-            # below the threshold during the interval). Makes non-stop clearly
-            # beat stop-and-place without a raw speed reward.
-            if self._nonstop_ok:
-                r += cfg.w_nonstop_bonus
-                comp["nonstop_bonus"] = cfg.w_nonstop_bonus
+            # GENTLE placement = gentle release AND the object did not slide far
+            # after touching the table.
+            self._gentle_placed = bool(
+                getattr(self, "_gentle_release", False) and
+                slide <= cfg.gentle_slide_tol)
+            if cfg.reward_mode == "R0":
+                # legacy: full placement bonus regardless of release quality,
+                # plus the non-stop bonus if the interval was non-stop.
+                r += cfg.w_place_success
+                comp["place_success"] = cfg.w_place_success
+                if self._nonstop_ok:
+                    r += cfg.w_nonstop_bonus
+                    comp["nonstop_bonus"] = cfg.w_nonstop_bonus
+            else:
+                # R1/R2: the big bonuses require a GENTLE placement; a
+                # non-gentle (fast/dropped) placement gets only partial credit
+                # and NO non-stop bonus, so a gentle place strictly out-scores
+                # a fast drop.
+                if self._gentle_placed:
+                    r += cfg.w_place_gentle
+                    comp["place_gentle"] = cfg.w_place_gentle
+                    if self._nonstop_ok:
+                        r += cfg.w_nonstop_bonus
+                        comp["nonstop_bonus"] = cfg.w_nonstop_bonus
+                else:
+                    r += cfg.w_place_partial
+                    comp["place_partial"] = cfg.w_place_partial
 
         # ---- post-placement integrity: object must stay placed ----
         if self._placed:
@@ -778,16 +836,25 @@ class NonStopPlacementEnv(gym.Env):
         r -= cfg.w_time
         comp["time"] = comp.get("time", 0) - cfg.w_time
 
-        # ---- success flags ----
+        # ---- success flags (distinct types per Section 3) ----
         place_ok = self._place_rewarded and not self._post_place_fail
+        gentle_ok = place_ok and getattr(self, "_gentle_placed", False)
         goal_ok = self._goal_rewarded
         nonstop_ok = place_ok and getattr(self, "_nonstop_ok", False)
+        gentle_nonstop_ok = gentle_ok and getattr(self, "_nonstop_ok", False)
         task_ok = bool(place_ok and goal_ok and self._collided_steps == 0)
+        info["placement_success"] = place_ok          # (1) legacy placement
+        info["gentle_placement_success"] = gentle_ok   # (2) gentle placement
+        info["nonstop_placement_success"] = nonstop_ok  # (3) non-stop place
+        info["gentle_nonstop_success"] = gentle_nonstop_ok  # (4) gentle+nonstop
+        info["whole_task_success"] = task_ok           # (5) +goal reached
+        # backward-compatible aliases (used by existing eval/plots/logger)
         info["place_success"] = place_ok
         info["nonstop_success"] = nonstop_ok
         info["task_success"] = task_ok
         info["nonstop_task_success"] = bool(task_ok and nonstop_ok)
         info["post_place_fail"] = self._post_place_fail
+        info["gentle_release"] = getattr(self, "_gentle_release", False)
         info["reward_components"] = comp
         info["base_speed"] = base_speed
         info["min_speed_interval"] = (
@@ -799,6 +866,12 @@ class NonStopPlacementEnv(gym.Env):
         info["task_stop_time"] = self._task_stop_time
         info["whole_task_nonstop"] = bool(
             task_ok and self._task_stop_time <= 0.0)
+        # release-quality metrics (for Section 10 recording)
+        ri = self._release_info or {}
+        info["release_vxy"] = ri.get("obj_vxy")
+        info["release_vz"] = ri.get("obj_vz")
+        info["release_bottom_gap"] = ri.get("bottom_gap")
+        info["release_tilt_deg"] = ri.get("tilt_deg")
         return r, info
 
     # ---------- evaluation logging ----------

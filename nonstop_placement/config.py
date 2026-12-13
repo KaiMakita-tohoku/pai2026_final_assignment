@@ -82,6 +82,16 @@ class Config:
     # placement must satisfy all conditions for this many consecutive control
     # steps before being counted a success (stability, not a single frame).
     place_hold_steps: int = 6          # 6 steps / 20 Hz = 0.3 s
+    # ---- gentle-placement thresholds (validated against the scripted nonstop
+    # reference: it releases at |vxy|~0.10, |vz|~0.05, bottom gap ~0.005 m,
+    # slide ~0.003 m, tilt ~11 deg at 0.2 m/s, so these are achievable). A
+    # GENTLE placement additionally requires a low-velocity, low, upright,
+    # non-sliding release -- i.e. the object is set down, not dropped/thrown. ----
+    gentle_vxy_tol: float = 0.12       # m/s, object world horizontal speed
+    gentle_vz_tol: float = 0.10        # m/s, object world vertical speed
+    gentle_bottom_gap_tol: float = 0.02   # m, object bottom above table top
+    gentle_tilt_tol_deg: float = 20.0  # deg, object tilt from upright
+    gentle_slide_tol: float = 0.02     # m, horizontal slide after table contact
 
     # ---- non-stop definition ----
     # During the placement interval the base translational speed must stay at
@@ -155,6 +165,26 @@ class Config:
     # positive counterpart to w_bad_release. Fires once at the release event in
     # the safe pose, so it cannot be farmed and never rewards a bad release.
     w_good_release: float = 8.0        # one-time bonus for releasing well-timed
+
+    # ---- reward mode (R0/R1/R2), switchable without code duplication ----
+    #   R0: current reward (place_success + nonstop_bonus regardless of how the
+    #       object was released; a fast drop that lands in tolerance still wins).
+    #   R1: integrity fix -- the big one-time bonuses require a GENTLE release.
+    #       A non-gentle release gets only a small partial-credit placement
+    #       reward (useful early-learning signal) and NO nonstop_bonus, so a
+    #       gentle place strictly out-scores a fast drop.
+    #   R2: R1 plus a near-target world-horizontal-speed penalty on the
+    #       estimated object (encourages cancelling base velocity with the arm
+    #       so the release is slow), active only near the target.
+    reward_mode: str = "R0"
+    # R1: placement bonus split into gentle vs non-gentle (partial credit).
+    w_place_gentle: float = 20.0       # one-time bonus for a GENTLE placement
+    w_place_partial: float = 4.0       # one-time partial credit for a non-gentle
+    #                                    (fast/dropped) placement in tolerance
+    # R2: near-target world horizontal speed penalty (quadratic above v_tol).
+    w_vel: float = 2.0                 # penalty weight
+    vel_tol: float = 0.10              # m/s, allowed world horizontal speed
+    vel_radius: float = 0.20           # m, EE->target radius where it is active
 
     # ---- randomization (stage4, off by default) ----
     randomize: bool = False

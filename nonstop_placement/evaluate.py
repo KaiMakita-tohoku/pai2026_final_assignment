@@ -147,6 +147,18 @@ class ScriptedController:
             a[-1] = 1.0 if bx > 0.4 else -1.0
             return a
 
+        if self.variant == "fast_drop":
+            # place-while-moving but open the instant the EE is near the target
+            # without slowing the object -- a fast drop (the L4 failure mode).
+            set_base(self.speed)
+            cur_q = env._arm_target.copy()
+            wp = np.array([self.tgt[0], self.tgt[1], self.rest_z + 0.02])
+            q_des = solve_arm_ik(env, wp, seed_q=[1.5, -0.5, 1.2, -0.6])
+            a[base_i:base_i + 4] = np.clip(
+                (q_des - cur_q) / self.cfg.joint_step, -1, 1)
+            a[-1] = 1.0 if env._ee_target_dist() < 0.12 else -1.0
+            return a
+
         if self.variant == "ready_dwell":
             # drive alongside, bring the arm to the placement-ready pose and
             # HOLD there without ever opening (probes w_place_ready_open /
@@ -330,11 +342,17 @@ def _episode_metrics(env, info, rew_tot, comp_tot):
         "reward": rew_tot,
         "reward_components": comp_tot,
         "place_success": info.get("place_success", False),
+        "gentle_success": info.get("gentle_placement_success", False),
+        "gentle_nonstop_success": info.get("gentle_nonstop_success", False),
         "nonstop_success": info.get("nonstop_success", False),
         "task_success": info.get("task_success", False),
         "nonstop_task_success": info.get("nonstop_task_success", False),
         "whole_task_nonstop": info.get("whole_task_nonstop", False),
         "post_place_fail": info.get("post_place_fail", False),
+        "release_vxy": info.get("release_vxy"),
+        "release_vz": info.get("release_vz"),
+        "release_bottom_gap": info.get("release_bottom_gap"),
+        "release_tilt_deg": info.get("release_tilt_deg"),
         "min_speed_interval": info.get("min_speed_interval"),
         "task_min_speed": info.get("task_min_speed"),
         "task_stop_time": info.get("task_stop_time"),
@@ -418,6 +436,7 @@ def mode_reward_check(args):
         ("nonstop", "non-stop place + goal"),
         ("stop_place", "stop to place + goal"),
         ("low_speed", "low-speed place + goal"),
+        ("fast_drop", "fast drop while moving (L4 mode)"),
         ("goto_goal", "skip placing, go to goal"),
         ("pass_only", "just pass the table"),
         ("idle", "stop and idle"),
@@ -441,12 +460,13 @@ def mode_reward_check(args):
         rows.append((v, desc, m))
     rows.sort(key=lambda r: r[2]["reward"], reverse=True)
     print(f"\n{'variant':<16}{'reward':>9}{'disc':>9}  {'place':>6} "
-          f"{'nonstp':>7} {'task':>6}  description")
-    print("-" * 86)
+          f"{'gentle':>6} {'nonstp':>7} {'g+ns':>5}  description")
+    print("-" * 94)
     for v, desc, m in rows:
         print(f"{v:<16}{m['reward']:>9.2f}{m['disc_reward']:>9.2f}  "
-              f"{str(m['place_success']):>6} {str(m['nonstop_success']):>7} "
-              f"{str(m['task_success']):>6}  {desc}")
+              f"{str(m['place_success']):>6} {str(m['gentle_success']):>6} "
+              f"{str(m['nonstop_success']):>7} "
+              f"{str(m['gentle_nonstop_success']):>5}  {desc}")
     print("\nPer-component cumulative reward:")
     allk = sorted({k for _, _, m in rows for k in m["reward_components"]})
     hdr = "variant".ljust(16) + "".join(f"{k:>13}" for k in allk)
@@ -612,7 +632,8 @@ def _save_plots(traj, cfg, prefix):
 # ----------------------------------------------------------------------------
 def _cfg_from_args(args):
     return Config(stage=args.stage, arm_control=args.arm_control,
-                  stage2_speed=args.speed, seed=args.seed)
+                  stage2_speed=args.speed, seed=args.seed,
+                  reward_mode=getattr(args, "reward_mode", "R0"))
 
 
 def build_parser():
@@ -625,6 +646,7 @@ def build_parser():
                    choices=["workspace", "joint"])
     p.add_argument("--variant", default="nonstop")
     p.add_argument("--speed", type=float, default=0.2)
+    p.add_argument("--reward_mode", default="R0", choices=["R0", "R1", "R2"])
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--video", action="store_true")
     p.add_argument("--plots", action="store_true")
