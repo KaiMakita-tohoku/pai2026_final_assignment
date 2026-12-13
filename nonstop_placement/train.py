@@ -199,6 +199,9 @@ def train_curriculum(args):
 
     base_cfg = Config(stage=args.stage, arm_control=args.arm_control,
                       seed=args.seed).__dict__.copy()
+    best_final_rate = -1.0            # best eval place-rate seen on the FINAL
+    best_final_path = os.path.join(OUT, f"ppo_{tag}_best.zip")
+    final_level_name = levels[-1]["name"]
 
     for li, lvl in enumerate(levels):
         cfg_dict = dict(base_cfg)
@@ -245,6 +248,12 @@ def train_curriculum(args):
                   f"place={ev['place_rate']*100:5.1f}% "
                   f"nonstop={ev['nonstop_rate']*100:5.1f}% "
                   f"err={ev['mean_err']:.3f}")
+            # keep the best model evaluated on the FINAL (target) condition, so
+            # a transient peak is not lost to later catastrophic forgetting.
+            if lvl["name"] == final_level_name and \
+                    ev["place_rate"] > best_final_rate:
+                best_final_rate = ev["place_rate"]
+                model.save(best_final_path)
             if ev["place_rate"] >= args.promote_thresh:
                 consec += 1
                 if consec >= 2:
@@ -260,7 +269,16 @@ def train_curriculum(args):
             break
 
     model_path = os.path.join(OUT, f"ppo_{tag}.zip")
-    model.save(model_path)
+    # Prefer the best model seen on the FINAL condition over the end-of-run
+    # weights (which may have drifted after a transient peak). Only if the
+    # final level was reached and scored above zero.
+    if best_final_rate > 0 and os.path.exists(best_final_path):
+        import shutil
+        shutil.copyfile(best_final_path, model_path)
+        print(f"using best-on-final model (place_rate={best_final_rate:.2f})")
+        os.remove(best_final_path)
+    else:
+        model.save(model_path)
     agg_log.save(os.path.join(OUT, f"train_log_{tag}.npz"))
     with open(os.path.join(OUT, f"curriculum_{tag}.json"), "w") as f:
         json.dump(history, f, indent=2)
