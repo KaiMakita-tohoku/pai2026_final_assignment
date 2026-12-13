@@ -161,20 +161,31 @@ per-component breakdown; also writes `outputs/reward_check.json`.
 ..\.venv\Scripts\python.exe evaluate.py --mode benchmark --nenvs 1,2,4,8 --torch_threads 1
 ```
 
-### Training (short smoke-test budgets shown)
+### Training
+
+Curriculum training (recommended) — one continuously-updated policy per stage,
+auto-promoting a Level when place-success >= 80% on two consecutive 20-episode
+evals; the best model across Levels is kept:
 
 ```powershell
-..\.venv\Scripts\python.exe train.py --stage stage1 --arm_control joint --nenvs 8 --timesteps 300000 --n_steps 1024 --batch_size 512 --n_epochs 6 --torch_threads 1 --ent_coef 0.03 --plots
-..\.venv\Scripts\python.exe train.py --stage stage2 --arm_control joint --speed 0.2 --nenvs 8 --timesteps 300000 --torch_threads 1 --ent_coef 0.02 --plots
-..\.venv\Scripts\python.exe train.py --stage stage3 --arm_control joint --nenvs 8 --timesteps 300000 --torch_threads 1 --ent_coef 0.02 --plots
+..\.venv\Scripts\python.exe train.py --stage stage1 --curriculum --arm_control joint --nenvs 8 --torch_threads 1 --ent_coef 0.02 --level_budget 45000 --level_chunk 15000 --eval_eps 20 --promote_thresh 0.8 --train_jitter_reach 0.06 --seed 0 --plots
+..\.venv\Scripts\python.exe train.py --stage stage2 --curriculum --arm_control joint --nenvs 8 --torch_threads 1 --ent_coef 0.02 --level_budget 80000 --level_chunk 20000 --eval_eps 20 --promote_thresh 0.8 --train_jitter_reach 0.05 --seed 0 --plots
 ```
 
-Stages 1 and 2 are independent sanity experiments for the environment and
-reward; stage3 trains a fresh single policy for the whole task (no freezing or
-reuse of stage1/2 policies). Arm control is **joint-space** (`--arm_control
-joint`): the workspace/IK mode is numerically unstable near the target (the
-Jacobian flips and the EE swings to the wrong side), which prevented learning;
-joint control is stable and is now the default for training.
+Curriculum Level tables live in the `CURRICULA` dict in `train.py` (data, not
+code). The start conditions each Level sets are config fields read by `env.py`
+(`curr_start_reach`, `curr_base_x`, `stage2_speed`); one env serves every Level.
+
+Single-condition training (no curriculum) for probing a fixed setting:
+
+```powershell
+..\.venv\Scripts\python.exe train.py --stage stage1 --arm_control joint --nenvs 8 --timesteps 120000 --torch_threads 1 --ent_coef 0.02 --seed 0 --curr_start_reach 0.0
+```
+
+Stages 1/2/3 are independent policies (no weight reuse across stages; curriculum
+continual learning is only within a stage). Arm control is **joint-space**: the
+workspace/IK mode is numerically unstable near the target (the Jacobian flips
+and the EE swings to the wrong side), which prevented learning.
 
 ### Policy evaluation (metrics + video + plots)
 
@@ -212,54 +223,80 @@ success rates), `reward_check.json`, `benchmark.json`, `policy_eval.json`,
   an external sensor (camera); this is the one place ground truth is used for a
   signal, and it feeds judging, not shaped reward.
 
-## Results (CPU, 300k steps/stage, net [128,128], n_envs=8)
+## Results (CPU, joint control, net [128,128], n_envs=8, gamma=0.99)
 
-- **CPU throughput** (training config): n_envs 1/4/8 -> 554 / 773 / 974 PPO
-  steps/s. 8 envs is best; 300k steps ~= 5 min/stage.
+Success conditions differ per stage: **Stage 1** = stable placement + gripper
+clear (goal excluded, base fixed); **Stage 2** = placement while the base
+drives at constant speed (non-stop if the base stays >= 0.08 m/s through the
+placement interval); **Stage 3** = full single-policy task incl. goal.
+
+- **CPU throughput**: ~900-970 PPO steps/s at n_envs=8 when the machine is
+  idle (drops to ~350 under contention). 300k steps ~= 5-10 min.
 - **Scripted nonstop reference**: full task + non-stop success, settled error
-  0.033 m, base speed >= 0.16 m/s through the placement interval. Proves the
-  task is physically feasible.
-- **Reward comparison** (cumulative, scripted): nonstop 42.3 (highest) >
-  stop_place 41.6 (places but stops, so non-stop flag False) > oscillate -8.6 >
-  goto_goal / pass_only -11.5 > drop_early -12.1 > idle -21.6 > crash -25.4 >
-  throw -34.4 > ret_crash -1559. Ranking matches the assignment's expectation.
-- **Stage 1 (fixed base, arm+gripper, joint control): 100% placement success**
-  over 20 eval episodes, mean settled error 0.023 m, 0% dropped. This is a
-  learned PPO policy, not scripted. (Goal is unreachable with a fixed base, so
-  task/goal success is 0% by design for Stage 1.)
-- **Stage 2 (constant 0.2 m/s base)**: 0% placement at 300k. The arm must time
-  the reach to the ~2 s window while the base passes the target; harder than
-  Stage 1 and not solved in 300k.
-- **Stage 3 (single policy, full task)**: 0% placement at 300k. The base learns
-  to drive partway (x -> ~0.86 of the way) and reduce the approach error, but
-  does not complete approach + place + release in 300k from scratch.
+  0.033 m, base speed >= 0.16 m/s through the interval. Task is feasible.
+- **Reward comparison** (cumulative / gamma-discounted, scripted): nonstop
+  52.9 / 11.5 (highest) > stop_place 42.2 / 8.8 (places but stops -> non-stop
+  flag False) > low_speed 14.9 > ret_crash 1.5 > ready_dwell -7.2 > throw -9.0
+  > oscillate -9.7 > goto_goal/pass_only -11.9 > drop_early -12.2 >
+  grip_flicker -21.8 > idle -22.2. Non-stop now clearly beats stop-and-place
+  (one-time `w_nonstop_bonus`); reward-hacking probes (dwell/flicker) are
+  clearly negative; no shaping is earned after release.
+- **Stage 1 (fixed base, from the NORMAL carry pose, curr_start_reach=0.0):
+  100% placement** (30/30, fixed and +/-0.1 jittered starts), mean settled
+  error 0.024 m, release speed ~0 m/s, 0% dropped. Learned via the 9-level
+  reach curriculum (0.95 -> 0.0) in ~285k steps. A learned PPO policy, not
+  scripted. This fixes the prior "reach=0.95 only" limitation.
+- **Stage 2 (constant speed, near-ready start): 100% place AND 100% non-stop
+  at the target 0.20 m/s** (30/30), min forward speed in the interval
+  +0.094 m/s (no reversing/oscillation), settled error 0.046 m. Achieved by a
+  speed-first curriculum (0.05 -> 0.20 m/s at a near-target start). **Caveat:**
+  from the near-ready start the policy releases almost immediately as it passes
+  (object speed ~0.63 m/s at release, so the `bad_release` penalty fires); the
+  object still settles in tolerance, but this is a fast "drop-as-you-pass", not
+  a gentle place. The harder Stage-2 levels (base start moved back to the
+  origin + full carry pose) are NOT solved within budget.
+- **Stage 3**: not run to completion this round (per the instruction to prefer
+  Stage 2 and not start long Stage-3 training until Stage 2 is solved at the
+  normal condition).
 
-## What made Stage 1 learnable (bottlenecks fixed this round)
+## What worked (this round)
 
-1. **Arm servo gains** were too weak; the arm drooped ~0.26 rad under load and
-   could not reach the placement pose. Raised the position-servo kp/kv.
-2. **Stage-1 target was unreachable** from the origin (1.3 m vs ~0.7 m reach).
-   Stage 1 now fixes the base alongside the target (`stage1_base_x`).
-3. **Workspace/IK control was unstable** near the target -> switched training to
-   joint control.
-4. **Approach exploration**: a Stage-1 start curriculum (`stage1_start_reach`)
-   begins the arm partway toward the placement pose (carry pose unchanged for
-   driving), giving an informative approach gradient.
-5. **Gripper-release timing** (the final barrier): the policy never opened the
-   gripper because opening was only ever penalized. Added a place-readiness
-   open shaping (`w_place_ready_open`, rewards opening only when the EE is at
-   the target, low and slow) plus a one-time `w_good_release` bonus. No success
-   criterion was relaxed.
+1. **Non-stop vs stop reward gap**: added a one-time `w_nonstop_bonus` (10),
+   paid only when a placement succeeds AND the base never dropped below the
+   non-stop speed in the interval. Non-stop now scores 52.9 vs stop 42.2.
+2. **Collision mode**: added `collision_mode` ("per_step" vs "terminate").
+   terminate = one-time `w_collision` + end episode; `w_collision` (8) exceeds
+   the worst-case whole-episode time penalty (6.4) so crashing early is never a
+   cheap escape, and no remaining-time term is added (which had over-scared the
+   policy away from the table).
+3. **Broke the "hover closed" local optimum** that blocked placement below
+   reach 0.95: reduced the per-step parking shaping (reach/place_speed 0.5 ->
+   0.15 so idling near the target is net-negative), and added two gated
+   gradients -- `w_descend` (potential-based pull of the held object down to
+   the rest height when xy-aligned) and `w_open_action` (reward a commanded
+   open action when aligned and not-high). Both gated to the safe-release
+   region; they cannot farm or cause a bad release, and the reward ranking is
+   preserved. These let Stage 1 learn from the full carry pose.
+4. **Curriculum + best-model capture**: train.py runs a stage's Levels on one
+   continually-updated policy, promotes on 2 consecutive >=80% evals, and keeps
+   the best model across Levels so a transient peak is not lost to later drift.
 
 ## Known issues / next steps
 
-- **Stage 2 and Stage 3 do not place yet at 300k.** They are learning the right
-  tendencies (base drives, error decreases) but have not acquired the full
-  timed approach+release. The single most promising next step is to carry the
-  Stage-1 release skill into Stage 2/3 via the same start-curriculum and a short
-  speed/approach curriculum (start slower / nearer, then anneal), and to train
-  longer (0.5-1 M steps) once the curriculum is in place. This is a deliberate
-  stopping point for review before committing long runs.
-- Randomization (stage4) and LiDAR are config switches, off by default, for
-  after the fixed-scene single-policy task converges.
+- **Stage 2 from the full carry pose / origin start is unsolved.** The policy
+  places non-stop at 0.2 m/s only when it starts near the placement-ready pose;
+  moving the base start back (so the arm must extend from the carry pose AND
+  track the moving target) stalls. The most promising next step is a dedicated
+  "track the moving target while descending" shaping or a slower base-start
+  anneal with more budget per Level, plus reducing the near-start release
+  speed (the current fast drop trips bad_release).
+- The near-ready-start Stage-2 release is fast (~0.63 m/s). To make it a gentle
+  place, add an interval that requires the object's *world* speed to be low at
+  release even while the base moves (the arm must move backward to cancel base
+  velocity) -- this is the true non-stop placement skill.
+- Stage 3 (full single policy) and stage4 randomization / LiDAR remain for
+  after Stage 2 is solved at the normal condition. Per the budget rule, no long
+  Stage-3 run was started.
+- **CPU timing caveat**: long curricula (~25-35 min) must be run detached;
+  throughput halves under background contention.
 
