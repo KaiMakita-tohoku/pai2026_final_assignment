@@ -259,6 +259,47 @@ placement interval); **Stage 3** = full single-policy task incl. goal.
   Stage 2 and not start long Stage-3 training until Stage 2 is solved at the
   normal condition).
 
+## Gentle non-stop placement (quality of the release)
+
+The Stage-2 non-stop placement above releases the object **while it is still
+moving** (fast "drop as you pass"), not a gentle set-down. This round added the
+analysis, criteria and reward machinery to fix that, and measured how far PPO
+gets.
+
+- **L4 fast-drop diagnosis**: the object detaches at step 1 with world speed
+  ~0.63 m/s, decomposed as |vxy|=0.33 and **|vz|=0.54 (a downward drop)**; tilt
+  rises 9 deg -> 49 deg. The `bad_release` penalty (-10) fires on all 30/30
+  episodes, yet R0 still awards place_success (+20) and nonstop_bonus (+10), so
+  under R0 the fast drop nets +33 and is reward-optimal. This is the integrity
+  gap.
+- **Gentle criteria (5 distinct success types)**: `placement`,
+  `gentle_placement`, `nonstop_placement`, `gentle_nonstop`, `whole_task`.
+  Gentle adds, to the legacy placement test: release |vxy| <= 0.12, |vz| <=
+  0.10 m/s, object bottom within 0.02 m of the table, tilt <= 20 deg, and
+  slide after contact <= 0.02 m. **Thresholds were validated against the
+  scripted reference** (it releases at |vxy|~0.10, |vz|~0.04, gap ~0.005,
+  tilt ~11 deg, slide ~0.003 -> gentle_nonstop True), not tuned to results.
+- **Reward modes** (switch `reward_mode` / `--reward_mode`): R0 = legacy;
+  R1 = the big one-time bonuses require a gentle release, else only partial
+  credit (w_place_partial=4) and no non-stop bonus; R2 = R1 + a near-target
+  penalty on the estimated object's world horizontal speed. Verified the L4
+  fast-drop earns +33 under R0 but only +7.4 under R1/R2, while a gentle place
+  earns ~+52 -- fast dropping is no longer advantaged.
+- **Training result (from the L4 weights, 150k-300k each)**: no run reached
+  `gentle_nonstop` success, but R1 came close: place 30/30, nonstop 30/30, and
+  release |vxy|=0.082, |vz|=0.087, gap=0.006 m, tilt=15.4 deg -- **four of the
+  five gentle conditions pass**; only **slide = 0.046 m (> 0.02)** fails (the
+  object is released slowly but still has some horizontal motion and slides).
+  R2 variants instead set the object down flat (gap/vz/tilt/slide all tiny) but
+  release while still moving horizontally (|vxy|~0.20). Neither learned the
+  velocity-cancelling arm retraction.
+- **Action-space feasibility (Section 8)**: confirmed the arm CAN cancel the
+  base velocity -- at the placement pose the Jacobian gives up to ~1.19 m/s of
+  backward EE world velocity (the base is 0.2 m/s), joint-rate limit 2.4 rad/s.
+  So gentle non-stop is physically representable in the current joint action
+  space; the gap is exploration, not actuation. The scripted reference
+  achieves gentle_nonstop, confirming feasibility.
+
 ## What worked (this round)
 
 1. **Non-stop vs stop reward gap**: added a one-time `w_nonstop_bonus` (10),
@@ -283,20 +324,21 @@ placement interval); **Stage 3** = full single-policy task incl. goal.
 
 ## Known issues / next steps
 
-- **Stage 2 from the full carry pose / origin start is unsolved.** The policy
-  places non-stop at 0.2 m/s only when it starts near the placement-ready pose;
-  moving the base start back (so the arm must extend from the carry pose AND
-  track the moving target) stalls. The most promising next step is a dedicated
-  "track the moving target while descending" shaping or a slower base-start
-  anneal with more budget per Level, plus reducing the near-start release
-  speed (the current fast drop trips bad_release).
-- The near-ready-start Stage-2 release is fast (~0.63 m/s). To make it a gentle
-  place, add an interval that requires the object's *world* speed to be low at
-  release even while the base moves (the arm must move backward to cancel base
-  velocity) -- this is the true non-stop placement skill.
+- **Gentle non-stop placement is not yet learned by PPO.** The non-stop
+  placement releases while the object is still moving (R1: slow but slides
+  0.046 m; R2: flat but |vxy|~0.20). The object is physically able to be set
+  down gently (scripted reference and Jacobian both confirm it), so the gap is
+  exploration: the policy does not discover the arm retraction that cancels the
+  base velocity at release. Most promising next step: combine R1 and R2
+  (require low world speed AND low slide) and give it a longer dedicated budget,
+  or add a brief curriculum that starts the base slightly slower so the
+  retraction is easier to discover, then anneal to 0.2 m/s.
+- **Stage 2 from the full carry pose / origin start is unsolved** (separate from
+  the gentle issue): the near-ready start is what makes the current non-stop
+  result work; moving the base start back stalls.
 - Stage 3 (full single policy) and stage4 randomization / LiDAR remain for
-  after Stage 2 is solved at the normal condition. Per the budget rule, no long
-  Stage-3 run was started.
-- **CPU timing caveat**: long curricula (~25-35 min) must be run detached;
+  after Stage 2 is solved gently at the normal condition. Per the budget rule,
+  no long Stage-3 run was started.
+- **CPU timing caveat**: long curricula (~20-35 min) must be run detached;
   throughput halves under background contention.
 

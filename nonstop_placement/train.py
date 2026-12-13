@@ -124,7 +124,7 @@ def evaluate_model(model, cfg_dict, n_episodes=20, seed_base=10000,
     When jitter is True a small physically-safe start variation is applied so
     the score reflects robustness, not just the single fixed start.
     """
-    place = nonstop = 0
+    place = nonstop = gentle = gentle_nonstop = 0
     errs = []
     for ep in range(n_episodes):
         cd = dict(cfg_dict)
@@ -144,16 +144,24 @@ def evaluate_model(model, cfg_dict, n_episodes=20, seed_base=10000,
                 break
         place += int(info.get("place_success", False))
         nonstop += int(info.get("nonstop_success", False))
+        gentle += int(info.get("gentle_placement_success", False))
+        gentle_nonstop += int(info.get("gentle_nonstop_success", False))
         o = env._obj_pos()
         t = env._target()
         errs.append(float(np.hypot(o[0] - t[0], o[1] - t[1])))
         env.close()
     return dict(place_rate=place / n_episodes,
                 nonstop_rate=nonstop / n_episodes,
+                gentle_rate=gentle / n_episodes,
+                gentle_nonstop_rate=gentle_nonstop / n_episodes,
                 mean_err=float(np.mean(errs)))
 
 
 def _make_model(venv, args):
+    if getattr(args, "init_model", None):
+        model = PPO.load(args.init_model, env=venv, device="cpu")
+        model.ent_coef = args.ent_coef
+        return model
     return PPO(
         "MlpPolicy", venv, device="cpu", seed=args.seed,
         n_steps=args.n_steps, batch_size=args.batch_size,
@@ -168,7 +176,8 @@ def train(args):
     """Single-condition training (no curriculum)."""
     torch.set_num_threads(max(1, args.torch_threads))
     cfg = Config(stage=args.stage, arm_control=args.arm_control,
-                 stage2_speed=args.speed, seed=args.seed)
+                 stage2_speed=args.speed, seed=args.seed,
+                 reward_mode=args.reward_mode)
     if args.curr_start_reach >= 0:
         cfg.curr_start_reach = args.curr_start_reach
     if args.curr_jitter_reach > 0:
@@ -177,18 +186,62 @@ def train(args):
         cfg.curr_base_x = args.curr_base_x
     if args.curr_jitter_base_x > 0:
         cfg.curr_jitter_base_x = args.curr_jitter_base_x
+    if args.w_vel >= 0:
+        cfg.w_vel = args.w_vel
+    if args.vel_tol >= 0:
+        cfg.vel_tol = args.vel_tol
     cfg_dict = cfg.__dict__.copy()
 
     fns = [make_env_fn(cfg_dict, args.seed + i) for i in range(args.nenvs)]
     venv = DummyVecEnv(fns) if args.nenvs == 1 else SubprocVecEnv(fns)
     model = _make_model(venv, args)
     cb = SuccessLogger()
-    model.learn(total_timesteps=args.timesteps, callback=cb,
-                progress_bar=False)
-    tag = f"{args.stage}_{args.arm_control}_s{args.seed}"
+
+    tag = f"{args.stage}_{args.arm_control}_{args.reward_mode}_s{args.seed}"
     model_path = os.path.join(OUT, f"ppo_{tag}.zip")
-    model.save(model_path)
+    best_path = os.path.join(OUT, f"ppo_{tag}_best.zip")
+    # chunked training with periodic gentle-nonstop evaluation; keep the best
+    # model by gentle_nonstop rate and early-stop on two consecutive >= thresh.
+    chunk = args.level_chunk
+    used = 0
+    consec = 0
+    best_key = (-1.0, -1.0)
+    history = []
+    metric = args.promote_metric      # e.g. "gentle_nonstop_rate"
+    while used < args.timesteps:
+        model.learn(total_timesteps=chunk, callback=cb,
+                    reset_num_timesteps=(used == 0), progress_bar=False)
+        used += chunk
+        ev = evaluate_model(model, cfg_dict, n_episodes=args.eval_eps,
+                            seed_base=20000 + used)
+        history.append(dict(steps=used, **ev))
+        print(f"  steps={used:>7} place={ev['place_rate']*100:5.1f}% "
+              f"gentle={ev['gentle_rate']*100:5.1f}% "
+              f"nonstop={ev['nonstop_rate']*100:5.1f}% "
+              f"gentle_nonstop={ev['gentle_nonstop_rate']*100:5.1f}% "
+              f"err={ev['mean_err']:.3f}")
+        key = (ev[metric], ev["gentle_rate"])
+        if key > best_key:
+            best_key = key
+            model.save(best_path)
+        if ev[metric] >= args.promote_thresh:
+            consec += 1
+            if consec >= 2:
+                print(f"  reached {metric} >= {args.promote_thresh} twice.")
+                break
+        else:
+            consec = 0
+    # keep the best-by-metric model
+    if best_key[0] > 0 and os.path.exists(best_path):
+        import shutil
+        shutil.copyfile(best_path, model_path)
+        os.remove(best_path)
+        print(f"using best model ({metric}={best_key[0]:.2f})")
+    else:
+        model.save(model_path)
     cb.save(os.path.join(OUT, f"train_log_{tag}.npz"))
+    with open(os.path.join(OUT, f"history_{tag}.json"), "w") as f:
+        json.dump(history, f, indent=2)
     venv.close()
     print(f"saved model -> {model_path}")
     if args.plots:
@@ -388,6 +441,16 @@ def build_parser():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--ent_coef", type=float, default=0.02)
     p.add_argument("--plots", action="store_true")
+    p.add_argument("--reward_mode", default="R0", choices=["R0", "R1", "R2"])
+    p.add_argument("--init_model", default=None,
+                   help="warm-start weights (within-stage reuse only)")
+    p.add_argument("--promote_metric", default="place_rate",
+                   help="eval metric for promotion/best (e.g. "
+                        "gentle_nonstop_rate)")
+    p.add_argument("--w_vel", type=float, default=-1.0,
+                   help="override R2 velocity-penalty weight (<0 = keep config)")
+    p.add_argument("--vel_tol", type=float, default=-1.0,
+                   help="override R2 velocity tolerance (<0 = keep config)")
     # single-run start overrides (for experiments; no new files)
     p.add_argument("--curr_start_reach", type=float, default=-1.0)
     p.add_argument("--curr_jitter_reach", type=float, default=0.0)
