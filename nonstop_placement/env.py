@@ -57,6 +57,17 @@ class NonStopPlacementEnv(gym.Env):
         self._build_spaces()
 
         self._renderer = None
+        # RSI state pool (loaded once, reused every reset). Empty if disabled or
+        # the file is missing (then reset uses normal starts).
+        self._rsi_pool = []
+        self._rsi_used = False
+        if self.cfg.rsi_prob > 0 and self.cfg.rsi_states_path:
+            p = self.cfg.rsi_states_path
+            if not os.path.isabs(p):
+                p = os.path.join(here, p)
+            if os.path.exists(p):
+                d = np.load(p, allow_pickle=True)
+                self._rsi_pool = list(d["states"])
 
     # ---------- id caching ----------
     def _cache_ids(self):
@@ -285,6 +296,45 @@ class NonStopPlacementEnv(gym.Env):
         self.data.qpos[:] = qsave
         return best_q
 
+    # ---------- Reference State Initialization (RSI) support ----------
+    def capture_state(self):
+        """Full physical + env-internal snapshot for RSI. Physics via MuJoCo's
+        standedized full state (qpos/qvel/act/ctrl/mocap/time/warm-start); env
+        internals needed to reproduce the transition and reward are copied
+        separately. Used ONLY to seed episodes, never as an action source."""
+        size = mujoco.mj_stateSize(self.model,
+                                   mujoco.mjtState.mjSTATE_FULLPHYSICS)
+        phys = np.zeros(size)
+        mujoco.mj_getState(self.model, self.data,
+                           phys, mujoco.mjtState.mjSTATE_FULLPHYSICS)
+        return dict(
+            phys=phys,
+            arm_target=self._arm_target.copy(),
+            grip_target=float(self._grip_target),
+            wheel_l=float(self._wheel_l_cmd),
+            wheel_r=float(self._wheel_r_cmd),
+            prev_height_gap=float(self._prev_height_gap),
+            prev_place_dist=float(self._prev_place_dist),
+            prev_goal_dist=float(self._prev_goal_dist),
+        )
+
+    def _restore_state(self, s):
+        """Restore a captured RSI state. Latches that would hand out past
+        reward (released/placed/rewarded/interval) are deliberately NOT set, so
+        RSI never grants prior success reward (Section 5.2/5.5)."""
+        mujoco.mj_setState(self.model, self.data, s["phys"],
+                           mujoco.mjtState.mjSTATE_FULLPHYSICS)
+        mujoco.mj_forward(self.model, self.data)
+        self._arm_target = np.asarray(s["arm_target"]).copy()
+        self._grip_target = s["grip_target"]
+        self._wheel_l_cmd = s["wheel_l"]
+        self._wheel_r_cmd = s["wheel_r"]
+        self._prev_height_gap = s["prev_height_gap"]
+        # distance baselines use the restored geometry so progress is measured
+        # from here, not handed out retroactively.
+        self._prev_place_dist = self._obj_est_target_dist()
+        self._prev_goal_dist = self._base_goal_dist()
+
     # ---------- reset ----------
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
@@ -400,7 +450,10 @@ class NonStopPlacementEnv(gym.Env):
         self._post_place_fail = False
         self._gentle_release = False
         self._gentle_placed = False
+        self._gentle_deferred = 0.0
+        self._gentle_hold_counter = 0
         self._released_latched = False
+        self._rsi_used = False
         self._place_time = None
         self._nonstop_ok = False
         self._task_min_speed = np.inf
@@ -411,6 +464,8 @@ class NonStopPlacementEnv(gym.Env):
         self._contact_gone_t = None
         self._first_contact_t = None
         self._first_contact_xy = None
+        self._open_cmd_xy = None
+        self._detach_xy = None
         self._first_leg_contact_t = None
         self._detach_t = None
         self._settle_t = None
@@ -427,6 +482,22 @@ class NonStopPlacementEnv(gym.Env):
             0.0, self._obj_est_pos()[2]
             - (cfg.table_top_z + cfg.object_half_z))
         self._traj = []  # for evaluation logging
+
+        # ---- Reference State Initialization (optional) ----
+        # With probability rsi_prob, overwrite the just-built start with a
+        # scripted-reference mid-trajectory physical state so the policy can
+        # explore the pre-contact / pre-release regime. The success latches
+        # above stay False, so no past reward is granted (Section 5).
+        if cfg.rsi_prob > 0 and self._rsi_pool:
+            if rng.uniform() < cfg.rsi_prob:
+                s = self._rsi_pool[rng.integers(len(self._rsi_pool))]
+                self._restore_state(s)
+                # small physically-safe jitter on arm targets (keeps grasp)
+                if cfg.rsi_jitter > 0:
+                    self._arm_target = self._arm_target + rng.uniform(
+                        -cfg.rsi_jitter, cfg.rsi_jitter, size=4)
+                self._set_ctrl(self._wheel_l_cmd, self._wheel_r_cmd)
+                self._rsi_used = True
 
         return self._obs(), {}
 
@@ -607,6 +678,7 @@ class NonStopPlacementEnv(gym.Env):
         # gripper-open command event (first positive open action)
         if self._open_cmd_t is None and self._last_grip_action > 0.1:
             self._open_cmd_t = t
+            self._open_cmd_xy = obj_xy.copy()
         # first contact-gone event (fingers no longer touching object)
         if self._contact_gone_t is None and self._released_latched is False \
                 and not self._finger_object_contact() and self._open_cmd_t is not None:
@@ -630,6 +702,23 @@ class NonStopPlacementEnv(gym.Env):
                 and self._released):
             self._settle_t = t
             self._settle_xy = obj_xy.copy()
+
+    def _obj_est_tilt_gap(self):
+        """Estimated object tilt (deg) and bottom gap (m) from the EE pose and
+        the KNOWN grasp geometry (object rigidly held at the EE orientation,
+        centre ~ EE site). Realistic signal for shaped reward -- no object
+        truth. The success JUDGE uses the true pose instead."""
+        Ree = self.data.site_xmat[self.sid_ee].reshape(3, 3)
+        tilt = float(np.degrees(np.arccos(np.clip(Ree[2, 2], -1, 1))))
+        c = self._obj_est_pos()
+        hx, hy, hz = self.model.geom_size[self.gid_obj]
+        lowest = np.inf
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                for sz in (-1, 1):
+                    corner = c + Ree @ np.array([sx * hx, sy * hy, sz * hz])
+                    lowest = min(lowest, corner[2])
+        return tilt, float(lowest) - self.cfg.table_top_z
 
     # ---------- step ----------
     def step(self, action):
@@ -869,6 +958,7 @@ class NonStopPlacementEnv(gym.Env):
             self._released = True
             self._released_latched = True
             self._detach_t = t_now               # full-detachment event
+            self._detach_xy = obj_true[:2].copy()
             ov = self._obj_vel()                 # truth: judging/eval only
             R = self.data.xmat[self.bid_obj].reshape(3, 3)
             tilt_deg = float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1))))
@@ -923,17 +1013,21 @@ class NonStopPlacementEnv(gym.Env):
 
                 def q(x, tol):
                     return float(np.clip(1.0 - max(0.0, x - tol) / tol, 0.0, 1.0))
+                # estimated tilt/gap from EE pose + known grasp geometry (not
+                # object truth) so the shaped reward stays implementable on real
+                # hardware (Section 2.5).
+                est_tilt, est_gap = self._obj_est_tilt_gap()
                 quality = (q(evxy, cfg.gentle_vxy_tol) *
                            q(evz, cfg.gentle_vz_tol) *
-                           q(max(0.0, bottom_gap), cfg.gentle_bottom_gap_tol) *
-                           q(tilt_deg, cfg.gentle_tilt_tol_deg))
+                           q(max(0.0, est_gap), cfg.gentle_bottom_gap_tol) *
+                           q(est_tilt, cfg.gentle_tilt_tol_deg))
                 r += cfg.w_good_release * quality
                 comp["good_release"] = cfg.w_good_release * quality
                 # one-time non-gentle-release cost (how far over tolerance the
                 # release is), scaled by w_release_tip. Zero when within gentle.
                 over = (max(0.0, evxy - cfg.gentle_vxy_tol) / cfg.gentle_vxy_tol
                         + max(0.0, evz - cfg.gentle_vz_tol) / cfg.gentle_vz_tol
-                        + max(0.0, tilt_deg - cfg.gentle_tilt_tol_deg)
+                        + max(0.0, est_tilt - cfg.gentle_tilt_tol_deg)
                         / cfg.gentle_tilt_tol_deg)
                 if cfg.w_release_tip > 0 and over > 0:
                     cost = cfg.w_release_tip * over
@@ -985,8 +1079,13 @@ class NonStopPlacementEnv(gym.Env):
                 # and NO non-stop bonus, so a gentle place strictly out-scores
                 # a fast drop.
                 if self._gentle_placed:
-                    r += cfg.w_place_gentle
-                    comp["place_gentle"] = cfg.w_place_gentle
+                    # Pay only a fraction now; the remainder is deferred until
+                    # the object STAYS gently placed (Section 2.4), so later
+                    # slide/topple forfeits the deferred part.
+                    now_frac = 1.0 - cfg.gentle_hold_frac
+                    r += cfg.w_place_gentle * now_frac
+                    comp["place_gentle"] = cfg.w_place_gentle * now_frac
+                    self._gentle_deferred = cfg.w_place_gentle * cfg.gentle_hold_frac
                     if self._nonstop_ok:
                         r += cfg.w_nonstop_bonus
                         comp["nonstop_bonus"] = cfg.w_nonstop_bonus
@@ -1016,6 +1115,20 @@ class NonStopPlacementEnv(gym.Env):
             if (post_slide > cfg.gentle_slide_tol or toppled or
                     off_target or fell):
                 self._gentle_placed = False
+
+        # ---- deferred gentle payment (Section 2.4): pay the held-back part of
+        # the gentle bonus only after the object has STAYED gently placed for
+        # gentle_hold_steps beyond the initial settle. If gentleness is revoked
+        # above, the deferred part is never paid.
+        if (self._place_rewarded and self._gentle_deferred > 0 and
+                self._gentle_placed):
+            self._gentle_hold_counter += 1
+            if self._gentle_hold_counter >= cfg.gentle_hold_steps:
+                r += self._gentle_deferred
+                comp["place_gentle_held"] = self._gentle_deferred
+                self._gentle_deferred = 0.0
+        elif not self._gentle_placed:
+            self._gentle_hold_counter = 0
 
         # ---- goal progress: only AFTER placement (gated) ----
         if self._placed:
@@ -1098,6 +1211,20 @@ class NonStopPlacementEnv(gym.Env):
                 self._obj_pos()[:2] - self._settle_xy))
         else:
             info["post_settle_slide"] = None
+        # per-interval horizontal displacement (Section 2.3)
+        fc = self._first_contact_xy
+        oc = self._open_cmd_xy
+        dt = self._detach_xy
+        st = self._settle_xy
+        cur = self._obj_pos()[:2]
+
+        def disp(a, b):
+            return (float(np.linalg.norm(np.asarray(b) - np.asarray(a)))
+                    if a is not None and b is not None else None)
+        info["disp_contact_to_open"] = disp(fc, oc)
+        info["disp_open_to_detach"] = disp(oc, dt)
+        info["disp_detach_to_settle"] = disp(dt, st)
+        info["disp_settle_to_end"] = disp(st, cur)
         info["obj_angvel"] = float(np.linalg.norm(self._obj_angvel()))
         return r, info
 

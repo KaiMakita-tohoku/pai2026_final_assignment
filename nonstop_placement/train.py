@@ -89,6 +89,8 @@ def build_cfg(args, overrides=None):
         cfg.w_vel = args.w_vel
     if getattr(args, "vel_tol", -1.0) >= 0:
         cfg.vel_tol = args.vel_tol
+    if getattr(args, "rsi_prob", -1.0) >= 0:
+        cfg.rsi_prob = args.rsi_prob
     # per-Level overrides (curriculum)
     for k, v in (overrides or {}).items():
         if k != "name":
@@ -274,7 +276,8 @@ def train(args):
           f"w_vel={cfg.w_vel} vel_tol={cfg.vel_tol} "
           f"curr_base_x={cfg.curr_base_x} curr_start_reach={cfg.curr_start_reach} "
           f"speed={cfg.stage2_speed} metric={metric}")
-    while used < args.timesteps:
+    rollout = args.n_steps * args.nenvs
+    while used + rollout <= args.timesteps:   # strict: full rollout must fit
         used += _learn_chunk(model, cb, args.level_chunk, started)
         started = True
         ev = evaluate_model(model, cfg, n_episodes=args.eval_eps,
@@ -379,8 +382,11 @@ def train_curriculum(args):
         consec = 0
         used = 0                   # REAL transitions in this level
         promoted = False
-        while used < args.level_budget and total_used < args.timesteps:
-            # do not exceed the global budget
+        rollout = args.n_steps * args.nenvs   # one full PPO rollout
+        # strict budget: only start a chunk if a full rollout still fits in the
+        # per-level AND global budgets, so neither cap is exceeded.
+        while (used + rollout <= args.level_budget and
+               total_used + rollout <= args.timesteps):
             req = min(args.level_chunk, args.timesteps - total_used)
             d = _learn_chunk(model, agg_log, req, started)
             started = True
@@ -409,12 +415,15 @@ def train_curriculum(args):
                     break
             else:
                 consec = 0
-        status = "PROMOTED" if promoted else "BUDGET-EXHAUSTED"
+        status = "PROMOTED" if promoted else "NOT-PROMOTED"
         print(f"  -> {lvl['name']} {status} after {used} real steps "
               f"(total {total_used})")
-        if not promoted and args.stop_on_fail:
-            print(f"  stopping curriculum: {lvl['name']} not solved on "
-                  f"{metric}.")
+        # Promotion gates the curriculum by DEFAULT: an unsolved level stops the
+        # run unless --allow_skip is given (a clearly-labelled non-curriculum
+        # experiment). This prevents advancing speeds at 0% gentle_nonstop.
+        if not promoted and not args.allow_skip:
+            print(f"  STOP: {lvl['name']} not solved on {metric}; not "
+                  f"advancing (use --allow_skip to override).")
             break
 
     model_path = os.path.join(OUT, f"ppo_{tag}.zip")
@@ -537,6 +546,8 @@ def build_parser():
                    help="override R2 velocity-penalty weight (<0 = keep config)")
     p.add_argument("--vel_tol", type=float, default=-1.0,
                    help="override R2 velocity tolerance (<0 = keep config)")
+    p.add_argument("--rsi_prob", type=float, default=-1.0,
+                   help="RSI reset probability (<0 = keep config default 0)")
     # single-run start overrides (for experiments; no new files)
     p.add_argument("--curr_start_reach", type=float, default=-1.0)
     p.add_argument("--curr_jitter_reach", type=float, default=0.0)
@@ -557,8 +568,9 @@ def build_parser():
                    help="jitter band on start_reach during curriculum training")
     p.add_argument("--train_jitter_base_x", type=float, default=0.0,
                    help="jitter band on base_x during curriculum training")
-    p.add_argument("--stop_on_fail", action="store_true",
-                   help="stop the curriculum if a Level is not solved")
+    p.add_argument("--allow_skip", action="store_true",
+                   help="advance the curriculum even if a Level is NOT promoted "
+                        "(labels a non-curriculum experiment; default stops)")
     return p
 
 

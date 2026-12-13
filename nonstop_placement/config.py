@@ -92,6 +92,11 @@ class Config:
     gentle_bottom_gap_tol: float = 0.02   # m, object bottom above table top
     gentle_tilt_tol_deg: float = 20.0  # deg, object tilt from upright
     gentle_slide_tol: float = 0.02     # m, horizontal slide after table contact
+    # Section 2.4: split the gentle placement bonus -- pay (1-frac) at settle,
+    # defer `frac` until the object stays gently placed for gentle_hold_steps
+    # more, so a later slide/topple forfeits the deferred part.
+    gentle_hold_frac: float = 0.5
+    gentle_hold_steps: int = 20        # control steps (=1.0 s at 20 Hz)
 
     # ---- non-stop definition ----
     # During the placement interval the base translational speed must stay at
@@ -199,6 +204,15 @@ class Config:
     rand_target_xy: float = 0.0
 
     seed: int = 0
+
+    # ---- Reference State Initialization (RSI) ----
+    # With probability rsi_prob, reset() restores a scripted-reference physical
+    # state (from rsi_states_path) to seed exploration of the pre-contact /
+    # pre-release regime. No past reward is granted at an RSI start. Final
+    # evaluation sets rsi_prob=0 (normal starts only).
+    rsi_prob: float = 0.0
+    rsi_states_path: str = "rsi_states.npz"
+    rsi_jitter: float = 0.02           # rad, small arm-target jitter at RSI
 
     def resolved(self):
         return asdict(self)

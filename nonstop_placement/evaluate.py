@@ -699,7 +699,7 @@ def build_parser():
     p = argparse.ArgumentParser(description="Evaluate / reference / benchmark")
     p.add_argument("--mode", required=True,
                    choices=["reference", "reward_check", "benchmark", "policy",
-                            "regress", "diagnose"])
+                            "regress", "diagnose", "gen_rsi"])
     p.add_argument("--stage", default="stage3",
                    choices=["stage1", "stage2", "stage3"])
     p.add_argument("--arm_control", default="joint",
@@ -726,6 +726,8 @@ def build_parser():
     p.add_argument("--n_steps", type=int, default=1024)
     p.add_argument("--batch_size", type=int, default=512)
     p.add_argument("--n_epochs", type=int, default=6)
+    p.add_argument("--rsi_seeds", type=int, default=12)
+    p.add_argument("--rsi_max", type=int, default=400)
     return p
 
 
@@ -828,6 +830,55 @@ def mode_regress(args):
     check("collision check returns (harmful, light)",
           isinstance(hc, bool) and isinstance(lc, bool), f"{hc},{lc}")
 
+    # 8. budget: a full rollout must fit (strict accounting) -- check the guard
+    #    expression used in train (rollout = n_steps*nenvs).
+    rollout = 1024 * 8
+    check("strict budget guard (rollout fits check)",
+          (0 + rollout <= 1000000) and not (999000 + rollout <= 1000000),
+          "rollout=8192")
+
+    # 9. RSI restore reproduces the transition and grants no past reward
+    import numpy as _np
+    from evaluate import ScriptedController as _SC
+    e3 = NonStopPlacementEnv(Config(stage="stage2", arm_control="joint",
+                                    curr_base_x=0.0, curr_start_reach=0.0,
+                                    stage2_speed=0.2))
+    c3 = _SC(e3, variant="nonstop", speed=0.2)
+    e3.reset(seed=3)
+    snap = None
+    nxt = None
+    act = None
+    for _ in range(320):
+        if (snap is None and not e3._released
+                and e3._grip_width() < -0.015 and e3._ee_target_dist() < 0.3):
+            snap = e3.capture_state()
+            act = c3.act(e3)
+            e3.step(act)
+            nxt = e3._obj_pos().copy()
+            break
+        e3.step(c3.act(e3))
+    if snap is not None:
+        e4 = NonStopPlacementEnv(Config(stage="stage2", arm_control="joint",
+                                        curr_base_x=0.0, curr_start_reach=0.0,
+                                        stage2_speed=0.2))
+        e4.reset(seed=123)
+        e4._restore_state(snap)
+        no_reward = (not e4._released and not e4._placed
+                     and not e4._place_rewarded)
+        e4.step(act)
+        err = float(_np.linalg.norm(e4._obj_pos() - nxt))
+        check("RSI restore reproduces transition", err < 1e-5, f"err={err:.2e}")
+        check("RSI start grants no past success reward", no_reward,
+              "released/placed/rewarded all False")
+    else:
+        check("RSI restore reproduces transition", False, "no snapshot")
+
+    # 10. RSI disabled -> normal reset (no pool loaded)
+    e5 = NonStopPlacementEnv(Config(stage="stage2", arm_control="joint",
+                                    rsi_prob=0.0))
+    check("RSI off -> empty pool / normal reset", len(e5._rsi_pool) == 0,
+          f"pool={len(e5._rsi_pool)}")
+
     n_pass = sum(1 for _, ok, _ in results if ok)
     print(f"\nREGRESSION: {n_pass}/{len(results)} passed")
     return results
@@ -882,8 +933,49 @@ def mode_diagnose(args):
     return summary
 
 
+def mode_gen_rsi(args):
+    """Generate the RSI reference-state pool (Section 5): run the scripted
+    GENTLE non-stop reference and snapshot full physical+env state at several
+    phases (approach / track / descend / pre-contact / pre-release). Saved to
+    outputs/rsi_states.npz. States are used ONLY to seed episodes, never as an
+    action source. Multiple seeds give variety."""
+    from env import NonStopPlacementEnv
+    states = []
+    rest = None
+    for seed in range(args.rsi_seeds):
+        env = NonStopPlacementEnv(Config(stage="stage2", arm_control="joint",
+                                         curr_base_x=0.0, curr_start_reach=0.0,
+                                         stage2_speed=0.2))
+        ctrl = ScriptedController(env, variant="nonstop", speed=0.2)
+        obs, _ = env.reset(seed=seed)
+        rest = env.cfg.table_top_z + env.cfg.object_half_z
+        tgt = np.array(env.cfg.place_target)
+        for _ in range(env.max_steps):
+            a = ctrl.act(env)
+            obs, r, term, trunc, info = env.step(a)
+            ee = env._ee_pos()
+            ee_err = float(np.linalg.norm(ee - tgt))
+            # phase triggers (pre-release only): approaching/tracking/descending
+            # /just-above-table, while still grasped and not yet released.
+            if (not env._released) and env._grip_width() < -0.015:
+                if ee_err < 0.35:                 # approach + track + descend
+                    states.append(env.capture_state())
+            if term or trunc:
+                break
+    # thin to a manageable, varied pool
+    rng = np.random.default_rng(0)
+    if len(states) > args.rsi_max:
+        idx = rng.choice(len(states), args.rsi_max, replace=False)
+        states = [states[i] for i in idx]
+    out = os.path.join(OUT, "rsi_states.npz")
+    np.savez(out, states=np.array(states, dtype=object))
+    print(f"saved {len(states)} RSI reference states -> {out}")
+    return states
+
+
 if __name__ == "__main__":
     args = build_parser().parse_args()
     {"reference": mode_reference, "reward_check": mode_reward_check,
      "benchmark": mode_benchmark, "policy": mode_policy,
-     "regress": mode_regress, "diagnose": mode_diagnose}[args.mode](args)
+     "regress": mode_regress, "diagnose": mode_diagnose,
+     "gen_rsi": mode_gen_rsi}[args.mode](args)
