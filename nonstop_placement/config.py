@@ -77,6 +77,10 @@ class Config:
     place_xy_tol: float = 0.06         # m, horizontal placement tolerance
     place_z_tol: float = 0.05          # m, vertical tolerance above table
     settle_speed: float = 0.05         # m/s, object considered "settled" below
+    # angular-speed ceiling (rad/s) for an UPRIGHT settled placement (R3). Set
+    # from the scripted reference (it settles near 0 rad/s); not tuned to a
+    # trained model.
+    settle_angvel: float = 0.5
     release_gap: float = 0.015         # m, finger->object clearance for release
     goal_radius: float = 0.15          # m, base reaches goal within this
     # placement must satisfy all conditions for this many consecutive control
@@ -190,7 +194,19 @@ class Config:
     #   R2: R1 plus a near-target world-horizontal-speed penalty on the
     #       estimated object (encourages cancelling base velocity with the arm
     #       so the release is slow), active only near the target.
+    #   R3: R1/R2 gentle logic PLUS a structural fix -- a placement only counts
+    #       (_placed) when the object is UPRIGHT and not spinning (tilt and
+    #       angular speed gated), so a tipped-over object earns NO placement /
+    #       partial / goal credit. Targets the observed tip-and-slide loophole.
     reward_mode: str = "R0"
+    # R3-O (oracle observation): when True, the observation is augmented with
+    # the object's world up-vector (3 values = body-frame Z axis expressed in
+    # world coords, i.e. xmat column 2). This is an ORACLE signal taken from sim
+    # truth, added because the base observation contains NO object-orientation
+    # cue, so a friction-grasped cuboid can hang/tip sideways with the policy
+    # blind to it. Labelled oracle in the report; kept OFF for R0..R3 so those
+    # stay comparable on the original observation.
+    obs_object_up: bool = False
     # R1: placement bonus split into gentle vs non-gentle (partial credit).
     w_place_gentle: float = 20.0       # one-time bonus for a GENTLE placement
     w_place_partial: float = 4.0       # one-time partial credit for a non-gentle
@@ -215,7 +231,10 @@ class Config:
     # pre-release regime. No past reward is granted at an RSI start. Final
     # evaluation sets rsi_prob=0 (normal starts only).
     rsi_prob: float = 0.0
-    rsi_states_path: str = "rsi_states.npz"
+    # saved by evaluate.py --mode gen_rsi into outputs/ (module-relative path
+    # resolved in env.py); previously defaulted to the module dir where the
+    # file does not live, so the RSI pool loaded EMPTY -- fixed here.
+    rsi_states_path: str = "outputs/rsi_states.npz"
     rsi_jitter: float = 0.02           # rad, small arm-target jitter at RSI
 
     def resolved(self):

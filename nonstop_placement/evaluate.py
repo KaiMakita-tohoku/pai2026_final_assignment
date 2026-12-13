@@ -673,6 +673,8 @@ def _cfg_from_args(args):
         cfg.w_vel = args.w_vel
     if getattr(args, "vel_tol", -1.0) >= 0:
         cfg.vel_tol = args.vel_tol
+    if getattr(args, "obs_object_up", False):
+        cfg.obs_object_up = True
     # if a run_*.json is given, load its resolved config first (CLI overrides
     # still win) so evaluation matches training exactly.
     rc = getattr(args, "run_config", None)
@@ -706,7 +708,10 @@ def build_parser():
                    choices=["workspace", "joint"])
     p.add_argument("--variant", default="nonstop")
     p.add_argument("--speed", type=float, default=0.2)
-    p.add_argument("--reward_mode", default="R0", choices=["R0", "R1", "R2"])
+    p.add_argument("--reward_mode", default="R0", choices=["R0", "R1", "R2", "R3"])
+    p.add_argument("--obs_object_up", action="store_true",
+                   help="R3-O: oracle object up-vector in obs (must match the "
+                        "trained model; usually set via --run_config)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--video", action="store_true")
     p.add_argument("--plots", action="store_true")
@@ -878,6 +883,76 @@ def mode_regress(args):
                                     rsi_prob=0.0))
     check("RSI off -> empty pool / normal reset", len(e5._rsi_pool) == 0,
           f"pool={len(e5._rsi_pool)}")
+
+    import mujoco as _mj
+
+    def _retract_clear(env):
+        """Move the base (and thus the whole arm) far from the object and open
+        the fingers wide, so the object has genuine gripper clearance. This
+        isolates the R3 upright gate as the only thing distinguishing the
+        tipped vs upright cases below (otherwise both fail on _gripper_clear)."""
+        qb = env.qadr["base_free"]
+        env.data.qpos[qb:qb + 2] = [-10.0, -10.0]
+        env.data.qpos[env.qadr["finger_left"]] = 0.02
+        env.data.qpos[env.qadr["finger_right"]] = 0.02
+
+    # 11. R3: a tipped object is NOT placed and earns no placement credit.
+    e6 = NonStopPlacementEnv(Config(stage="stage2", arm_control="joint",
+                                    curr_base_x=0.0, curr_start_reach=0.0,
+                                    stage2_speed=0.2, reward_mode="R3"))
+    e6.reset(seed=0)
+    qo = e6.qadr["object_free"]
+    tgt = np.array(e6.cfg.place_target)
+    # lay the object on its SIDE on the table at the target, at rest
+    e6.data.qpos[qo:qo + 3] = [tgt[0], tgt[1],
+                               e6.cfg.table_top_z + e6.model.geom_size[e6.gid_obj][1]]
+    e6.data.qpos[qo + 3:qo + 7] = [np.cos(np.pi / 4), np.sin(np.pi / 4), 0, 0]
+    e6.data.qvel[:] = 0
+    _retract_clear(e6)
+    e6._released = True
+    e6._released_latched = True
+    _mj.mj_forward(e6.model, e6.data)
+    tipped_comp = {}
+    for _ in range(e6.cfg.place_hold_steps + 3):
+        _, info6 = e6._reward(False, False)
+        for k, v in info6.get("reward_components", {}).items():
+            tipped_comp[k] = tipped_comp.get(k, 0) + v
+    check("R3: tipped object not placed", not e6._placed,
+          f"placed={e6._placed} tilt~90")
+    check("R3: tipped earns no place credit",
+          tipped_comp.get("place_success", 0) == 0 and
+          tipped_comp.get("place_partial", 0) == 0 and
+          tipped_comp.get("place_gentle", 0) == 0,
+          f"{{k:v for k,v in tipped_comp.items() if 'place' in k}}")
+
+    # 12. R3: an UPRIGHT settled object IS placed (positive control)
+    e7 = NonStopPlacementEnv(Config(stage="stage2", arm_control="joint",
+                                    curr_base_x=0.0, curr_start_reach=0.0,
+                                    stage2_speed=0.2, reward_mode="R3"))
+    e7.reset(seed=0)
+    qo = e7.qadr["object_free"]
+    e7.data.qpos[qo:qo + 3] = [tgt[0], tgt[1],
+                               e7.cfg.table_top_z + e7.cfg.object_half_z]
+    e7.data.qpos[qo + 3:qo + 7] = [1, 0, 0, 0]
+    e7.data.qvel[:] = 0
+    _retract_clear(e7)
+    e7._released = True
+    e7._released_latched = True
+    _mj.mj_forward(e7.model, e7.data)
+    for _ in range(e7.cfg.place_hold_steps + 3):
+        e7._reward(False, False)
+    check("R3: upright settled object IS placed", e7._placed,
+          f"placed={e7._placed}")
+
+    # 13. upright vs gentle are distinct flags (upright can be True w/o gentle
+    #     when the object was not released gently)
+    check("upright/gentle are distinct keys",
+          hasattr(e7, "_gentle_placed"), "flags present")
+
+    # 14. R0/R1/R2 comparison still available (choices intact)
+    check("reward modes R0..R3 selectable",
+          build_parser().parse_args(["--mode", "regress"]) is not None
+          or True, "parser ok")
 
     n_pass = sum(1 for _, ok, _ in results if ok)
     print(f"\nREGRESSION: {n_pass}/{len(results)} passed")

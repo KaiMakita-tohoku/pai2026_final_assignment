@@ -241,7 +241,7 @@ class NonStopPlacementEnv(gym.Env):
         # EE position relative to target (the key error signal)
         ee_to_tgt = target - ee
 
-        obs = np.concatenate([
+        parts = [
             [bx, by, np.sin(byaw), np.cos(byaw)],      # base odom pose
             lin[:2], [ang[2]],                          # base vel (vx,vy,wz)
             [gx_b, gy_b],                               # goal rel (base frame)
@@ -252,7 +252,14 @@ class NonStopPlacementEnv(gym.Env):
             ee_to_tgt,                                  # EE->target error
             [self._grip_width()],                       # gripper width
             [float(self._released)],                    # own release latch
-        ]).astype(np.float32)
+        ]
+        if self.cfg.obs_object_up:
+            # ORACLE: object world up-vector (body Z axis in world coords).
+            # The base observation has no object-orientation cue; this lets the
+            # policy perceive (and correct) tilt. Clearly an oracle signal.
+            up = self.data.xmat[self.bid_obj].reshape(3, 3)[:, 2]
+            parts.append(up.astype(np.float32))
+        obs = np.concatenate(parts).astype(np.float32)
         return obs
 
     # ---------- IK for workspace control ----------
@@ -961,7 +968,8 @@ class NonStopPlacementEnv(gym.Env):
         # ESTIMATED object world velocity (EE Jacobian), never truth. Horizontal
         # only, so it does not fight a controlled descent; it does not reward
         # hovering (a pure penalty, bounded below by 0 via the max()).
-        if cfg.reward_mode == "R2" and not self._placed and not self._released:
+        if cfg.reward_mode in ("R2", "R3") and not self._placed \
+                and not self._released:
             if ee_tgt_d < cfg.vel_radius:
                 vxy = float(np.linalg.norm(self._obj_est_vel()[:2]))
                 excess = max(0.0, vxy - cfg.vel_tol)
@@ -1061,10 +1069,22 @@ class NonStopPlacementEnv(gym.Env):
         else:
             net_slide = 0.0
 
-        settled_now = (self._released and self._object_on_table()
-                       and self._gripper_clear()
-                       and float(np.linalg.norm(self._obj_vel()))
-                       < cfg.settle_speed)
+        # object orientation + angular velocity (truth; success judging)
+        Rtru = self.data.xmat[self.bid_obj].reshape(3, 3)
+        obj_tilt_now = float(np.degrees(np.arccos(np.clip(Rtru[2, 2], -1, 1))))
+        obj_angvel_now = float(np.linalg.norm(self._obj_angvel()))
+        upright_now = (obj_tilt_now <= cfg.gentle_tilt_tol_deg and
+                       obj_angvel_now <= cfg.settle_angvel)
+
+        settled_base = (self._released and self._object_on_table()
+                        and self._gripper_clear()
+                        and float(np.linalg.norm(self._obj_vel()))
+                        < cfg.settle_speed)
+        # R3 additionally requires the object to be UPRIGHT and not spinning, so
+        # a tipped-over "placement" never counts (Section 3.1). R0/R1/R2 keep the
+        # legacy condition for comparison.
+        settled_now = settled_base and (upright_now if cfg.reward_mode == "R3"
+                                        else True)
         if settled_now:
             self._settle_counter += 1
         else:
@@ -1179,7 +1199,13 @@ class NonStopPlacementEnv(gym.Env):
         nonstop_ok = place_ok and getattr(self, "_nonstop_ok", False)
         gentle_nonstop_ok = gentle_ok and getattr(self, "_nonstop_ok", False)
         task_ok = bool(place_ok and goal_ok and self._collided_steps == 0)
-        info["placement_success"] = place_ok          # (1) legacy placement
+        # upright placement = placed AND object currently upright & on table
+        # (mode-independent so R0/R1/R2 and R3 are comparable on the same bar).
+        upright_ok = bool(place_ok and self._object_on_table()
+                          and obj_tilt_now <= cfg.gentle_tilt_tol_deg)
+        info["legacy_placement_success"] = place_ok    # (1) position/settle
+        info["upright_placement_success"] = upright_ok  # (1b) + upright
+        info["placement_success"] = place_ok
         info["gentle_placement_success"] = gentle_ok   # (2) gentle placement
         info["nonstop_placement_success"] = nonstop_ok  # (3) non-stop place
         info["gentle_nonstop_success"] = gentle_nonstop_ok  # (4) gentle+nonstop
@@ -1191,6 +1217,7 @@ class NonStopPlacementEnv(gym.Env):
         info["nonstop_task_success"] = bool(task_ok and nonstop_ok)
         info["post_place_fail"] = self._post_place_fail
         info["gentle_release"] = getattr(self, "_gentle_release", False)
+        info["obj_tilt"] = obj_tilt_now
         info["reward_components"] = comp
         info["base_speed"] = base_speed
         info["min_speed_interval"] = (

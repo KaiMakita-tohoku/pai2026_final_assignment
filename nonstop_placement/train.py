@@ -91,6 +91,8 @@ def build_cfg(args, overrides=None):
         cfg.vel_tol = args.vel_tol
     if getattr(args, "rsi_prob", -1.0) >= 0:
         cfg.rsi_prob = args.rsi_prob
+    if getattr(args, "obs_object_up", False):
+        cfg.obs_object_up = True
     # per-Level overrides (curriculum)
     for k, v in (overrides or {}).items():
         if k != "name":
@@ -538,7 +540,7 @@ def build_parser():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--ent_coef", type=float, default=0.02)
     p.add_argument("--plots", action="store_true")
-    p.add_argument("--reward_mode", default="R0", choices=["R0", "R1", "R2"])
+    p.add_argument("--reward_mode", default="R0", choices=["R0", "R1", "R2", "R3"])
     p.add_argument("--init_model", default=None,
                    help="warm-start weights (within-stage reuse only)")
     p.add_argument("--exp_id", default="",
@@ -553,6 +555,9 @@ def build_parser():
                    help="override R2 velocity tolerance (<0 = keep config)")
     p.add_argument("--rsi_prob", type=float, default=-1.0,
                    help="RSI reset probability (<0 = keep config default 0)")
+    p.add_argument("--obs_object_up", action="store_true",
+                   help="R3-O: add the object world up-vector (ORACLE) to the "
+                        "observation so the policy can perceive tilt")
     # single-run start overrides (for experiments; no new files)
     p.add_argument("--curr_start_reach", type=float, default=-1.0)
     p.add_argument("--curr_jitter_reach", type=float, default=0.0)

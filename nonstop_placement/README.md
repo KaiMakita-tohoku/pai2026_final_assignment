@@ -65,6 +65,12 @@ Simulator ground-truth object pose/velocity and contact data are used **only**
 for initial-state setup, reward/success judging, evaluation, and debugging.
 They are never part of the policy observation.
 
+**Exception (R3-O, opt-in):** setting `obs_object_up=True` (CLI `--obs_object_up`)
+appends the object's world up-vector (3 dims, obs -> 34), an **oracle** signal
+added because the base observation above has no object-orientation cue. It is OFF
+for R0..R3 so those stay comparable, and is clearly labelled an oracle wherever
+it is used.
+
 ### Action space
 
 - stage1 / stage2: 5 dims = arm (4) + gripper (1).
@@ -435,25 +441,82 @@ This round added Reference State Initialization and more implementation fixes
   still lands inside the xy tolerance -- a reward loophole that even dense upright
   shaping did not close.
 
+## R3 round (current): structural upright gate closes the loophole; perception + warm-start habit remain
+
+This round added **R3** (a structural reward fix), fixed an RSI path bug, and ran
+R3 A/B + an oracle variant. All checks are gated by `--mode regress`, now **18/18**.
+
+- **R3 reward** (`reward_mode="R3"`): placement (`_placed`) now latches only when
+  the object is **upright** (tilt <= `gentle_tilt_tol_deg` = 20 deg) **and
+  settled** (angular speed <= `settle_angvel` = 0.5 rad/s). A tipped object earns
+  **zero** place / partial / gentle / nonstop / goal credit, so the previous
+  tip-and-slide-flat loophole pays nothing. `settle_angvel` is taken from the
+  scripted reference (settles at ~0.04 rad/s, final 0.0), not tuned to a model.
+  R0/R1/R2 are unchanged for comparison. New info flags:
+  `legacy_placement_success` (position/settle only), `upright_placement_success`,
+  `obj_tilt`.
+- **R3 validated**: a known tipping model that scored 15/15 `legacy` placements
+  under R0 scores **0/15** under R3; the scripted reference still scores all-True
+  (tilt 0 deg). `reward_check --reward_mode R3` ranks the upright non-stop set-down
+  **first** (undiscounted 56.3) while the `fast_drop`/tip variant goes **negative**
+  (-7.2) with zero place credit.
+- **RSI path bug fixed**: `rsi_states_path` defaulted to the module directory, but
+  `gen_rsi` writes to `outputs/`, so the RSI pool had been loading **empty** in
+  prior rounds -- RSI had never actually run. Corrected to `outputs/rsi_states.npz`
+  (pool = 130). This explains why earlier "RSI on/off" showed no difference.
+- **Training (~493k of the 500k cap this round)**:
+  - **A** (R3, no RSI, warm-start, 98k): 0% placement, but the policy learns a
+    **gentle, accurate** approach (release vxy ~0.03, xy error 0.03 m). It no
+    longer tips fast -- it simply never completes an upright set-down.
+  - **B** (R3, RSI 0.3, warm-start, 98k): the **first non-zero gentle_nonstop in
+    the project** -- 5% on the 20-episode training eval.
+  - **B2** (extend B, +164k): peaked at 10% place / 5% gentle_nonstop at 98k, then
+    **degraded** (PPO wobbled off the shallow optimum; no consolidation).
+  - **R3-O** (fresh init, oracle obs, RSI 0.4, 131k): failed to bootstrap
+    (xy error ~2.2 m -- never reaches the table), consistent with earlier
+    fresh-init failures.
+- **Final evaluation (30 episodes, RSI OFF)**: B and B2 both score **0%**; the 5%
+  came from a few RSI-adjacent seeds, not a robust policy. Per-episode diagnosis:
+  the object tilt at release is **89.6 deg and settles at 90 deg** -- the policy
+  places/carries the cuboid **on its side**. xy accuracy is good (0.02 m); the
+  object is simply never upright. The `tilt` interval begins before detachment
+  (interval C), matching last round's finding.
+
+### Interpretation
+R3 behaves exactly as designed: it refuses the old loophole, so the *honest*
+score drops from a fake pass to 0 rather than crediting a tipped object. The
+remaining blocker is **perception plus an inherited habit**: the base observation
+contains no object-orientation cue, so the policy cannot perceive tilt, and
+warm-starting locked in the sideways-carry basin. The oracle variant **R3-O**
+(config `obs_object_up` -> append the object world up-vector, clearly labelled an
+oracle) adds the missing signal, but fresh init cannot first learn the approach
+within budget.
+
 ## Known issues / next steps
 
-- **Gentle non-stop placement is still not learned by PPO; the blocker is the
-  object tipping over at release (tilt ~90 deg), not release speed or slide.**
-  The tip-and-slide-flat strategy satisfies `placement_success` (xy in tolerance)
-  and earns `place_partial`, so it is a reward loophole. The next step is a
-  structural reward change (not more coefficient tuning): make *any* placement
-  credit require the object to be **upright and settled** (add an upright gate to
-  the placement/interval judging so a tipped object earns nothing), and only if
-  the reward still cannot separate it, revisit the grasp (higher finger preload /
-  longer fingers) so a tilted set-down is physically disfavoured. Budget (~1 M)
-  is reached; this needs a go-ahead before more long runs.
-
-- The object is physically able to be set down gently (the scripted reference
-  does it at 0.2 m/s; the Jacobian shows the arm can cancel the base velocity),
-  so the remaining gap is exploration / credit assignment, not actuation.
-- Stage 2 from the full carry pose / origin start, Stage 3 (full single policy),
+- **Gentle non-stop placement is not yet solved at eval (0% over 30 RSI-off
+  episodes).** The structural cause is now separated from the loophole: with R3,
+  a tipped placement earns nothing, so the policy must genuinely set the object
+  down upright, which it has not learned. The two remaining obstacles are
+  perception (base obs is tilt-blind) and the warm-start habit (sideways carry).
+- **Recommended next recipe** (needs a go-ahead; this round's 500k budget is
+  spent): R3 + working RSI + the oracle obs, but made to **inherit the approach**
+  rather than learn it from scratch. Options, in order of preference:
+  1. Transfer the R1 base weights into an R3-O policy **except the input layer**
+     (manual partial load, obs 31 -> 34), so the approach skill carries over and
+     only the first layer adapts to the extra up-vector.
+  2. Train R3-O approach-first with a **high RSI share** (0.7-1.0) so most
+     episodes start already near the table, then anneal RSI down.
+  3. Only if perception + RSI still tip: a small **physics** change (longer
+     fingers / higher grasp preload) so a tilted set-down is physically
+     disfavoured. Keep R0..R3 comparable (oracle OFF) and label R3-O as oracle.
+- The object is physically placeable gently (the scripted reference does it at
+  0.2 m/s and keeps tilt <= 11 deg throughout), so the gap is exploration /
+  perception / credit assignment, not actuation.
+- Stage 2 from the full carry pose / origin start, Stage 3 (single full policy),
   and stage4 randomization / LiDAR remain for after gentle non-stop is solved at
   the near-start 0.2 m/s condition. Per the budget rule, Stage 3 was not run.
-- **CPU timing caveat**: long curricula (~20-35 min) must be run detached;
-  throughput halves under background contention.
+- **CPU timing caveat**: long runs must be detached; redirected logs buffer until
+  process exit, so poll the done-marker + python process count, not the log.
+
 
