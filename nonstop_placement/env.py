@@ -908,12 +908,15 @@ class NonStopPlacementEnv(gym.Env):
                 r += cfg.w_good_release
                 comp["good_release"] = cfg.w_good_release
             else:
-                # R1/R2: the release bonus is GRADED by release quality and
-                # aligned with the gentle criteria, so a non-gentle release
-                # earns little or nothing (Section 7.2). Uses the estimated
-                # object velocity for the velocity terms (realistic) and the
-                # geometric gap/tilt for the pose terms. Quality in [0,1]:
-                # 1 = within all gentle tolerances, 0 = at/over twice tolerance.
+                # R1/R2: the release reward is GRADED by release quality and
+                # aligned with the gentle criteria (Section 7.2). Quality in
+                # [0,1] (1 = within all gentle tolerances). Additionally, a
+                # release that is clearly non-gentle (tipping / too fast) incurs
+                # a one-time COST, so opening early while the object is tilting
+                # or moving is net-negative, not merely low-reward -- this
+                # directly discourages the "open early and let it tumble"
+                # behaviour. Velocity terms use the estimate; gap/tilt use the
+                # known grasp geometry (documented in README).
                 ev = self._obj_est_vel()
                 evxy = float(np.hypot(ev[0], ev[1]))
                 evz = float(abs(ev[2]))
@@ -926,6 +929,16 @@ class NonStopPlacementEnv(gym.Env):
                            q(tilt_deg, cfg.gentle_tilt_tol_deg))
                 r += cfg.w_good_release * quality
                 comp["good_release"] = cfg.w_good_release * quality
+                # one-time non-gentle-release cost (how far over tolerance the
+                # release is), scaled by w_release_tip. Zero when within gentle.
+                over = (max(0.0, evxy - cfg.gentle_vxy_tol) / cfg.gentle_vxy_tol
+                        + max(0.0, evz - cfg.gentle_vz_tol) / cfg.gentle_vz_tol
+                        + max(0.0, tilt_deg - cfg.gentle_tilt_tol_deg)
+                        / cfg.gentle_tilt_tol_deg)
+                if cfg.w_release_tip > 0 and over > 0:
+                    cost = cfg.w_release_tip * over
+                    r -= cost
+                    comp["release_tip"] = comp.get("release_tip", 0) - cost
 
         # ---- placement success: all conditions must hold for N steps ----
         # net slide = object horizontal displacement since the FIRST table-top

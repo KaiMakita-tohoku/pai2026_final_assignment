@@ -165,6 +165,11 @@ class Config:
     # positive counterpart to w_bad_release. Fires once at the release event in
     # the safe pose, so it cannot be farmed and never rewards a bad release.
     w_good_release: float = 8.0        # one-time bonus for releasing well-timed
+    # One-time COST (R1/R2) for a non-gentle release: proportional to how far
+    # the release vxy / vz / tilt exceed the gentle tolerances, so opening the
+    # gripper while the object is still moving or tilting is net-negative. This
+    # targets the observed "open early -> object tumbles" failure directly.
+    w_release_tip: float = 6.0
 
     # ---- reward mode (R0/R1/R2), switchable without code duplication ----
     #   R0: current reward (place_success + nonstop_bonus regardless of how the

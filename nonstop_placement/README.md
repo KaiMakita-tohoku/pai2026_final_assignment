@@ -153,7 +153,20 @@ Reference variants: `nonstop`, `stop_place`, `goto_goal`, `pass_only`, `idle`,
 ```
 
 Ranks all canonical behaviours by cumulative reward and prints the
-per-component breakdown; also writes `outputs/reward_check.json`.
+per-component breakdown; also writes `outputs/reward_check.json`. Use
+`--reward_mode R0|R1|R2` to compare reward modes.
+
+### Regression tests and diagnostics
+
+```powershell
+..\.venv\Scripts\python.exe evaluate.py --mode regress
+..\.venv\Scripts\python.exe evaluate.py --mode diagnose --model outputs/ppo_stage2_joint_R1_s0.zip --stage stage2 --arm_control joint --curr_base_x 1.05 --curr_start_reach 0.85 --speed 0.2 --reward_mode R1
+```
+
+`regress` runs the implementation checks (reward-mode propagation, gentle vs
+drop, tilted bottom height, world velocity, promotion gating, scripted-reference
+physics, collision typing). `diagnose` compares retract variants (A policy / B
+up / C hold / D toward-base) around the release for slide-cause analysis.
 
 ### CPU benchmark (Section 10)
 
@@ -300,6 +313,64 @@ gets.
   space; the gap is exploration, not actuation. The scripted reference
   achieves gentle_nonstop, confirming feasibility.
 
+## Code-review fixes and corrected findings (latest round)
+
+A code review found several implementation bugs that had made the earlier
+Stage-2 numbers unreliable. All were fixed and gated by a regression suite
+(`python evaluate.py --mode regress`, 9/9 passing):
+
+- **Object velocity was measured wrong.** `_obj_vel` used `data.cvel` (a
+  com-frame spatial velocity), not the world-frame object-centre velocity.
+  Switched to `mj_objectVelocity(..., flg_local=0)` and validated it against
+  finite-differencing the object position (agree at release/settle). The old
+  measurement had *overstated* the fast-drop release speed (0.33/0.54) and
+  mis-scored release quality.
+- **The prior "non-stop placement" was knocking the object over.** With the
+  corrected velocity and a tilt-aware judge, the old L4/speed models are seen
+  to release the object while it is already tipping (tilt 9deg -> 93deg BEFORE
+  the gripper clears); it lands on its side. So the earlier "100% non-stop
+  placement" was NOT a valid upright placement. Reported honestly.
+- **Curriculum ignored the reward mode.** `train_curriculum` built its Config
+  without `reward_mode` / `w_vel` / `vel_tol`. Unified all Config construction
+  in `build_cfg()` so training and curriculum use identical settings; each
+  Level prints its resolved settings.
+- **Promotion/best-model was hardcoded to `place_rate`.** Now uses
+  `--promote_metric` (e.g. `gentle_nonstop_rate`); a Level is promoted only on
+  two consecutive evals >= threshold on that metric. 0% gentle_nonstop no
+  longer promotes.
+- **Step budget was approximate.** Training now counts real `num_timesteps`
+  deltas and enforces a global curriculum budget; rollout rounding is reported.
+- **Model overwrite risk.** `--exp_id` tags output files; a `run_*.json` stores
+  the resolved Config + PPO hyperparameters for exact re-evaluation.
+- **Physics judging hardened**: true lowest-corner height for a tilted object
+  (not centre-minus-half); `_gripper_clear` requires a geometric clearance (not
+  just "contact gone this step"); post-release finger/arm pushes on the placed
+  object are no longer exempted as "grasp"; per-step event timeline (open-cmd,
+  contact-gone, first-contact, detach, settle) and several slide metrics
+  (max / path / net / post-settle); post-placement re-evaluation revokes the
+  gentle flag if the object later slides, topples or falls.
+- **Reward integrity (Section 7.2/7.4)**: in R1/R2 `good_release` is now graded
+  by release quality (estimated vxy/vz + geometric gap/tilt, aligned with the
+  gentle tolerances) and a one-time `w_release_tip` cost makes a tipping/fast
+  release net-negative. R0 is left as the legacy baseline for comparison.
+
+**Re-evaluation under corrected judging** (fixed + jittered 30 eps): old L4 and
+R1 both score gentle_placement = 0 (L4 tips the object; R1 releases gently but
+misses the placement tolerance / slides). The scripted reference still scores
+gentle_nonstop = True (release vxy 0.014, vz 0.013, slide 0.003), confirming the
+task is feasible and the thresholds are calibrated to it. R2/R2-strong models
+from the previous round were deleted earlier and are reported as unavailable,
+not reconstructed from memory.
+
+**Speed curriculum under corrected R1** (near start, 0.10 -> 0.20 m/s, 819k
+real transitions): reaches place = 100% and nonstop = 100% at every speed up to
+0.20 m/s, but gentle = 0% throughout -- it still tips. Adding the `w_release_tip`
+cost and continuing 197k more drove the release velocity into the gentle range
+(vxy ~0.04, vz ~0.03) but the object still **slides ~0.07 m** after the faster
+approach, so gentle_placement stays 0%. Total real transitions this round
+~1.0 M (the budget cap). **Gentle non-stop placement is therefore still not
+learned by PPO; the remaining failing condition is post-contact slide.**
+
 ## What worked (this round)
 
 1. **Non-stop vs stop reward gap**: added a one-time `w_nonstop_bonus` (10),
@@ -324,21 +395,25 @@ gets.
 
 ## Known issues / next steps
 
-- **Gentle non-stop placement is not yet learned by PPO.** The non-stop
-  placement releases while the object is still moving (R1: slow but slides
-  0.046 m; R2: flat but |vxy|~0.20). The object is physically able to be set
-  down gently (scripted reference and Jacobian both confirm it), so the gap is
-  exploration: the policy does not discover the arm retraction that cancels the
-  base velocity at release. Most promising next step: combine R1 and R2
-  (require low world speed AND low slide) and give it a longer dedicated budget,
-  or add a brief curriculum that starts the base slightly slower so the
-  retraction is easier to discover, then anneal to 0.2 m/s.
-- **Stage 2 from the full carry pose / origin start is unsolved** (separate from
-  the gentle issue): the near-ready start is what makes the current non-stop
-  result work; moving the base start back stalls.
-- Stage 3 (full single policy) and stage4 randomization / LiDAR remain for
-  after Stage 2 is solved gently at the normal condition. Per the budget rule,
-  no long Stage-3 run was started.
+- **Gentle non-stop placement is not yet learned by PPO.** With the corrected
+  judging, the policy can be driven to a gentle *release velocity* (vxy ~0.04,
+  vz ~0.03 via the `w_release_tip` cost) while placing accurately and non-stop,
+  but the object then **slides ~0.07 m** after contacting the table, so
+  `gentle_placement` (which requires net slide <= 0.02 m) stays 0%. The gap is
+  no longer release speed but post-contact slide: the policy approaches/opens a
+  touch too fast or too early for the object to settle in place. Most promising
+  next steps (not yet run; budget reached): (a) make the one-time placement
+  bonus require the object to *stay* within tolerance for the full hold with no
+  slide, paid with a short delay; (b) a brief lower-speed base curriculum so
+  the controlled set-down is discovered, then anneal to 0.2 m/s; (c) Reference
+  State Initialization (Section 9) from the scripted set-down states to seed the
+  retract-and-settle behaviour.
+- The object is physically able to be set down gently (the scripted reference
+  does it at 0.2 m/s; the Jacobian shows the arm can cancel the base velocity),
+  so the remaining gap is exploration / credit assignment, not actuation.
+- Stage 2 from the full carry pose / origin start, Stage 3 (full single policy),
+  and stage4 randomization / LiDAR remain for after gentle non-stop is solved at
+  the near-start 0.2 m/s condition. Per the budget rule, Stage 3 was not run.
 - **CPU timing caveat**: long curricula (~20-35 min) must be run detached;
   throughput halves under background contention.
 
