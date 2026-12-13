@@ -903,9 +903,29 @@ class NonStopPlacementEnv(gym.Env):
             if far or high or fast:
                 r -= cfg.w_bad_release
                 comp["bad_release"] = -cfg.w_bad_release
-            else:
+            elif cfg.reward_mode == "R0":
+                # legacy: loose positive bonus for any "not far/high/fast" open.
                 r += cfg.w_good_release
                 comp["good_release"] = cfg.w_good_release
+            else:
+                # R1/R2: the release bonus is GRADED by release quality and
+                # aligned with the gentle criteria, so a non-gentle release
+                # earns little or nothing (Section 7.2). Uses the estimated
+                # object velocity for the velocity terms (realistic) and the
+                # geometric gap/tilt for the pose terms. Quality in [0,1]:
+                # 1 = within all gentle tolerances, 0 = at/over twice tolerance.
+                ev = self._obj_est_vel()
+                evxy = float(np.hypot(ev[0], ev[1]))
+                evz = float(abs(ev[2]))
+
+                def q(x, tol):
+                    return float(np.clip(1.0 - max(0.0, x - tol) / tol, 0.0, 1.0))
+                quality = (q(evxy, cfg.gentle_vxy_tol) *
+                           q(evz, cfg.gentle_vz_tol) *
+                           q(max(0.0, bottom_gap), cfg.gentle_bottom_gap_tol) *
+                           q(tilt_deg, cfg.gentle_tilt_tol_deg))
+                r += cfg.w_good_release * quality
+                comp["good_release"] = cfg.w_good_release * quality
 
         # ---- placement success: all conditions must hold for N steps ----
         # net slide = object horizontal displacement since the FIRST table-top
